@@ -1,0 +1,318 @@
+// DiagnosticsView.swift — S09: alat bantu & laporan kemampuan kamera
+// (komponen 8, 9, 10, 15; flow F08).
+//
+// - Toggle grid / leveler / histogram (disimpan di AppPreferences)
+// - Laporan kemampuan kamera: ringkasan perangkat + tabel lensa + sensor
+//   + encoder; state filled / partial (ada "Tidak tersedia")
+// - Aksi Lihat (teks laporan) / Bagikan (share sheet sistem — termasuk
+//   "Simpan ke File", should-have "Simpan laporan kemampuan ke file").
+
+import SwiftData
+import SwiftUI
+
+struct DiagnosticsView: View {
+    let profile: DeviceProfile
+    let preferences: AppPreferences
+    let modelContext: ModelContext
+
+    @State private var showShareSheet = false
+    @State private var reportText: String = ""
+    @State private var showReportText = false
+    /// Mode yang sedang diatur di seksi per-mode (M3).
+    @State private var perModeSelection: CameraMode = .photo
+    @Environment(\.dismiss) private var dismiss
+
+    private var lenses: [Lens] { profile.lenses }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: .dsSpace4) {
+                    toolsSection
+                    perModeSection
+                    reportSection
+                }
+                .padding(.dsSpace4)
+            }
+            .background(Color.dsBackground)
+            .navigationTitle("Diagnostik")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Tutup") { dismiss() }
+                }
+            }
+            .sheet(isPresented: $showShareSheet) {
+                ShareSheet(activityItems: [reportText]) {
+                    markSaved()
+                }
+            }
+            .sheet(isPresented: $showReportText) {
+                NavigationStack {
+                    ScrollView {
+                        Text(reportText)
+                            .font(.system(.body, design: .monospaced))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.dsSpace4)
+                    }
+                    .navigationTitle("Laporan kemampuan")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Tutup") { showReportText = false }
+                        }
+                        ToolbarItem(placement: .primaryAction) {
+                            Button("Bagikan") {
+                                showReportText = false
+                                showShareSheet = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .task {
+            reportText = ReportExporter.buildText(
+                profile: profile,
+                lenses: lenses,
+                report: profile.report
+            )
+        }
+    }
+
+    // MARK: - Alat bantu (default global; per-mode di seksi bawah, M3)
+
+    private var toolsSection: some View {
+        VStack(alignment: .leading, spacing: .dsSpace2) {
+            Text("Alat bantu")
+                .font(.dsTitle3)
+                .foregroundStyle(Color.dsText)
+            ToggleRow(
+                title: "Grid komposisi",
+                subtitle: "Rule-of-thirds di viewfinder",
+                isOn: Binding(
+                    get: { preferences.gridEnabled },
+                    set: {
+                        preferences.gridEnabled = $0
+                        SettingsStore.save(preferences, in: modelContext)
+                    }
+                )
+            )
+            ToggleRow(
+                title: "Leveler / waterpass",
+                subtitle: "Garis lurus + derajat kemiringan",
+                isOn: Binding(
+                    get: { preferences.levelerEnabled },
+                    set: {
+                        preferences.levelerEnabled = $0
+                        SettingsStore.save(preferences, in: modelContext)
+                    }
+                )
+            )
+            ToggleRow(
+                title: "Histogram cahaya",
+                subtitle: "Grafik cahaya live dari frame kamera",
+                isOn: Binding(
+                    get: { preferences.histogramEnabled },
+                    set: {
+                        preferences.histogramEnabled = $0
+                        SettingsStore.save(preferences, in: modelContext)
+                    }
+                )
+            )
+        }
+    }
+
+    // MARK: - Alat bantu per mode (M3)
+
+    /// Toggle grid/leveler/histogram khusus satu mode. Bila sebuah toggle
+    /// belum diatur untuk mode ini, nilainya ikut default global di atas
+    /// (subtitle "Ikut global"); menggeser toggle menulis override khusus
+    /// mode itu; "Reset ke global" menghapus semua override mode ini.
+    private var perModeSection: some View {
+        VStack(alignment: .leading, spacing: .dsSpace2) {
+            Text("Alat bantu per mode")
+                .font(.dsTitle3)
+                .foregroundStyle(Color.dsText)
+            Text("Atur grid, leveler, dan histogram khusus satu mode. Yang belum diatur ikut default global di atas.")
+                .font(.dsCaption)
+                .foregroundStyle(Color.dsTextMuted)
+            Picker("Mode", selection: $perModeSelection) {
+                ForEach(CameraMode.allCases, id: \.self) { mode in
+                    Text(mode.displayName).tag(mode)
+                }
+            }
+            .pickerStyle(.menu)
+            .tint(Color.dsAccent)
+            .accessibilityLabel("Pilih mode untuk alat bantu per mode")
+            ForEach(ToolToggleKind.allCases, id: \.self) { kind in
+                perModeToggleRow(kind)
+            }
+            if hasPerModeOverride {
+                Button("Reset \(perModeSelection.displayName) ke global") {
+                    SettingsStore.resetToolToggles(
+                        for: perModeSelection, in: preferences, context: modelContext
+                    )
+                }
+                .font(.dsFootnote)
+                .buttonStyle(.bordered)
+                .tint(Color.dsAccent)
+                .accessibilityLabel("Hapus semua override mode \(perModeSelection.displayName)")
+            }
+        }
+    }
+
+    private var hasPerModeOverride: Bool {
+        ToolToggleKind.allCases.contains { kind in
+            SettingsStore.toolToggleOverride(
+                kind, for: perModeSelection, in: preferences
+            ) != nil
+        }
+    }
+
+    private func perModeToggleRow(_ kind: ToolToggleKind) -> some View {
+        let effective = SettingsStore.toolToggle(
+            kind, for: perModeSelection, in: preferences
+        )
+        let override = SettingsStore.toolToggleOverride(
+            kind, for: perModeSelection, in: preferences
+        )
+        return ToggleRow(
+            title: kind.title,
+            subtitle: override == nil
+                ? "Ikut global — \(effective ? "aktif" : "mati")"
+                : "Khusus mode \(perModeSelection.displayName)",
+            isOn: Binding(
+                get: { effective },
+                set: {
+                    SettingsStore.saveToolToggle(
+                        kind, for: perModeSelection, value: $0,
+                        in: preferences, context: modelContext
+                    )
+                }
+            )
+        )
+    }
+
+    // MARK: - Laporan kemampuan (komponen 15)
+
+    private var reportSection: some View {
+        VStack(alignment: .leading, spacing: .dsSpace3) {
+            Text("Laporan kemampuan kamera")
+                .font(.dsTitle3)
+                .foregroundStyle(Color.dsText)
+            VStack(alignment: .leading, spacing: 0) {
+                reportRow(
+                    label: "Prosesor",
+                    value: "\(profile.cpuModel)"
+                )
+                reportRow(label: "Grafis", value: profile.gpuModel)
+                reportRow(label: "RAM", value: "\(profile.ramTotalMB) MB")
+                reportRow(
+                    label: "Giroskop",
+                    value: profile.hasGyroscope ? "Tersedia" : "Tidak tersedia",
+                    isWarning: !profile.hasGyroscope
+                )
+                reportRow(
+                    label: "Stabilisasi perangkat",
+                    value: profile.hasOIS ? "Tersedia" : "Tidak tersedia",
+                    isWarning: !profile.hasOIS
+                )
+                reportRow(label: "Resolusi maks", value: profile.maxVideoResolution)
+                reportRow(label: "FPS maks", value: "\(profile.maxFPS)")
+                reportRow(
+                    label: "4K/60",
+                    value: profile.supports4K60 ? "Didukung" : "Tidak didukung",
+                    isWarning: !profile.supports4K60
+                )
+                reportRow(
+                    label: "Slo-Mo",
+                    value: profile.supportsSlowMotion ? "Didukung" : "Tidak didukung",
+                    isWarning: !profile.supportsSlowMotion
+                )
+                reportRow(
+                    label: "Mesin disarankan",
+                    value: profile.recommendedEngine == .ai ? "AI penuh" : "Mode Lite"
+                )
+                ForEach(lenses, id: \.id) { lens in
+                    reportRow(
+                        label: "Lensa \(lens.type.displayName)",
+                        value: "\(String(format: "%.1f", lens.minZoom))x–"
+                            + "\(String(format: "%.1f", lens.maxZoom))x · "
+                            + (lens.supports4K ? "4K" : "tanpa 4K")
+                    )
+                }
+            }
+            .background(Color.dsSurface, in: .rect(cornerRadius: .dsRadiusLG))
+            HStack(spacing: .dsSpace3) {
+                Button("Lihat laporan") {
+                    showReportText = true
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color.dsAccent)
+                Button("Bagikan / simpan") {
+                    showShareSheet = true
+                }
+                .buttonStyle(.bordered)
+                .tint(Color.dsAccent)
+            }
+            if profile.report?.isSaved == true {
+                Label("Sudah dibagikan/disimpan", systemImage: "checkmark.circle.fill")
+                    .font(.dsCaption)
+                    .foregroundStyle(Color.dsSuccess)
+            }
+        }
+    }
+
+    private func reportRow(label: String, value: String, isWarning: Bool = false) -> some View {
+        HStack {
+            Text(label)
+                .font(.dsBody)
+                .foregroundStyle(Color.dsText)
+            Spacer()
+            Text(value)
+                .font(.system(size: 15, weight: .medium, design: .monospaced))
+                .foregroundStyle(isWarning ? Color.dsWarning : Color.dsTextMuted)
+                .multilineTextAlignment(.trailing)
+        }
+        .padding(.horizontal, .dsSpace4)
+        .frame(minHeight: 44)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(label), \(value)")
+    }
+
+    private func markSaved() {
+        guard let report = profile.report else { return }
+        report.isSaved = true
+        try? modelContext.save()
+    }
+}
+
+// MARK: - ToggleRow (komponen 20)
+
+struct ToggleRow: View {
+    let title: String
+    let subtitle: String
+    @Binding var isOn: Bool
+
+    var body: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.dsBody)
+                    .foregroundStyle(Color.dsText)
+                Text(subtitle)
+                    .font(.dsCaption)
+                    .foregroundStyle(Color.dsTextMuted)
+            }
+            Spacer()
+            Toggle("", isOn: $isOn)
+                .labelsHidden()
+                .tint(Color.dsAccent)
+        }
+        .padding(.dsSpace3)
+        .background(Color.dsSurface, in: .rect(cornerRadius: .dsRadiusMD))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(title), \(subtitle)")
+    }
+}

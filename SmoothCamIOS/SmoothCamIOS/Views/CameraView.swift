@@ -1,0 +1,842 @@
+// CameraView.swift — S02 camera viewfinder (F01–F09).
+//
+// M2: carousel 8 mode (S03) + panel per mode (Cinematic S04 / Pro S05 /
+// Filter S06 / Stabilisasi S07) + roda zoom (S08) + overlay grid/leveler/
+// histogram (S09) + Mirror & ganti kamera + Liquid Glass di semua kontrol
+// + transisi blur antar mode/kamera (komponen 23).
+// M1: preview live + jepret foto + rekam video + switch mode Photo/Video
+// (segmented; carousel 8 mode penuh = M2 — selesai di sini).
+// Izin: sheet penjelasan saat .notDetermined, layar denied saat ditolak,
+// tombol minta izin ulang bila pengguna menunda.
+
+import AVFoundation
+import SwiftData
+import SwiftUI
+
+struct CameraView: View {
+    let profile: DeviceProfile
+    let permissions: PermissionsService
+    let modelContext: ModelContext
+
+    @Query(sort: \AppPreferences.createdAt) private var prefsList: [AppPreferences]
+    @StateObject private var engine: CaptureEngine
+    @ObservedObject private var stabilization: StabilizationEngine
+    @ObservedObject private var processor: VideoFrameProcessor
+    @ObservedObject private var bokeh: BokehEngine
+
+    @State private var cinematic = CinematicSettings()
+    @State private var stabilizationSettings = StabilizationSettings()
+    @State private var proSettings = ProSettings()
+    @State private var selectedFilter: FilterID = .natural
+    @State private var showPermissionSheet = false
+    @State private var showDiagnostics = false
+    @State private var showSettings = false
+    @State private var showStabilizationPanel = false
+    @State private var isTransitioning = false
+    @State private var now = Date()
+    @State private var blink = false
+
+    private var preferences: AppPreferences? { prefsList.first }
+
+    private var effectiveEngine: EngineTier {
+        preferences?.engineOverride ?? profile.recommendedEngine
+    }
+
+    private var isLiteTier: Bool { profile.recommendedEngine == .lite }
+
+    init(profile: DeviceProfile, permissions: PermissionsService, modelContext: ModelContext) {
+        self.profile = profile
+        self.permissions = permissions
+        self.modelContext = modelContext
+        let engine = CaptureEngine(
+            store: CaptureStore(context: modelContext), profile: profile
+        )
+        _engine = StateObject(wrappedValue: engine)
+        _stabilization = ObservedObject(wrappedValue: engine.stabilization)
+        _processor = ObservedObject(wrappedValue: engine.processor)
+        _bokeh = ObservedObject(wrappedValue: engine.processor.bokeh)
+    }
+
+    var body: some View {
+        Group {
+            switch permissions.camera {
+            case .authorized:
+                viewfinder
+            case .denied, .restricted:
+                PermissionDeniedView(permissions: permissions)
+            case .notDetermined:
+                permissionPendingView
+            @unknown default:
+                permissionPendingView
+            }
+        }
+        .sheet(isPresented: $showPermissionSheet) {
+            PermissionExplanationView(
+                permissions: permissions,
+                onRequest: {
+                    showPermissionSheet = false
+                    Task { await permissions.requestAll() }
+                },
+                onCancel: { showPermissionSheet = false }
+            )
+        }
+        .sheet(item: $engine.reviewItem, onDismiss: { engine.discardReviewTempFile() }) { item in
+            ReviewSheet(
+                item: item,
+                store: CaptureStore(context: modelContext),
+                onClose: { engine.reviewItem = nil }
+            )
+        }
+        .sheet(isPresented: $showDiagnostics) {
+            if let preferences {
+                DiagnosticsView(
+                    profile: profile,
+                    preferences: preferences,
+                    modelContext: modelContext
+                )
+            }
+        }
+        .sheet(isPresented: $showSettings) {
+            if let preferences {
+                SettingsView(
+                    profile: profile,
+                    preferences: preferences,
+                    modelContext: modelContext
+                )
+            }
+        }
+        .onReceive(
+            NotificationCenter.default.publisher(
+                for: UIApplication.willEnterForegroundNotification
+            )
+        ) { _ in
+            permissions.refresh()
+        }
+        .onReceive(
+            NotificationCenter.default.publisher(
+                for: ProcessInfo.thermalStateDidChangeNotification
+            )
+        ) { _ in
+            // Suhu berubah (M4) — engine menurunkan/memulihkan kualitas.
+            engine.applyThermalState(ProcessInfo.processInfo.thermalState)
+        }
+        .task(id: permissions.camera) {
+            await ensurePermissionsAndStart()
+        }
+        .onReceive(
+            Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
+        ) { date in
+            now = date
+            blink.toggle()
+        }
+        .onChange(of: engine.toastMessage) { _, newValue in
+            guard let message = newValue else { return }
+            Task {
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                // M4: hanya hapus bila toast-nya MASIH pesan yang sama —
+                // toast baru yang datang dalam 4 detik tidak boleh ikut
+                // terhapus oleh timer toast lama.
+                if engine.toastMessage == message {
+                    engine.toastMessage = nil
+                }
+            }
+        }
+        .onChange(of: preferences?.histogramEnabled) { _, newValue in
+            // Toggle histogram GLOBAL berubah — terapkan nilai EFEKTIF
+            // untuk mode aktif (M3: override per-mode mengalahkan global).
+            // setHistogramEnabled mempertahankan perilaku M2 (rekonfigurasi
+            // ringan; ditunda + toast saat merekam).
+            if newValue != nil {
+                engine.setHistogramEnabled(effectiveHistogram)
+            }
+        }
+        .onChange(of: preferences?.perModeTogglesJSON) { _, newValue in
+            // Toggle per-mode berubah (dari DiagnosticsView) — terapkan
+            // histogram efektif untuk mode aktif (M3).
+            if newValue != nil {
+                engine.setHistogramEnabled(effectiveHistogram)
+            }
+        }
+        .onChange(of: stabilization.isLevel) { _, newValue in
+            // Haptic pendek saat leveler mencapai 0° (komponen 9).
+            if newValue {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            }
+        }
+        .onChange(of: engine.mode) { _, newMode in
+            // Mode baru: muat filter per-mode + sinkronkan engine.
+            if let preferences {
+                selectedFilter = SettingsStore.filter(for: newMode, in: preferences)
+            }
+            syncEngineSettings()
+        }
+        .onAppear {
+            loadSettingsFromPreferences()
+        }
+    }
+
+    // MARK: - Sinkronisasi pengaturan → engine
+
+    /// Toggle alat bantu EFEKTIF untuk mode aktif (M3 — per-mode, jatuh
+    /// ke global bila mode belum diatur khusus).
+    private var effectiveGrid: Bool {
+        guard let preferences else { return false }
+        return SettingsStore.toolToggle(.grid, for: engine.mode, in: preferences)
+    }
+
+    private var effectiveLeveler: Bool {
+        guard let preferences else { return true }
+        return SettingsStore.toolToggle(.leveler, for: engine.mode, in: preferences)
+    }
+
+    private var effectiveHistogram: Bool {
+        guard let preferences else { return false }
+        return SettingsStore.toolToggle(.histogram, for: engine.mode, in: preferences)
+    }
+
+    private func loadSettingsFromPreferences() {
+        guard let preferences else { return }
+        cinematic = SettingsStore.cinematicSettings(of: preferences)
+        stabilizationSettings = SettingsStore.stabilizationSettings(of: preferences)
+        selectedFilter = SettingsStore.filter(for: engine.mode, in: preferences)
+        engine.setStabilizationMode(stabilizationSettings.mode)
+        engine.setMirrorEnabled(preferences.mirrorEnabled)
+        syncEngineSettings()
+    }
+
+    private func syncEngineSettings() {
+        guard let preferences else { return }
+        engine.updateSettings(
+            cinematic: cinematic,
+            filter: selectedFilter,
+            histogramEnabled: effectiveHistogram,
+            effectiveEngine: effectiveEngine,
+            zoomCurve: SettingsStore.zoomCurve(of: preferences)
+        )
+    }
+
+    private func saveCinematic() {
+        guard let preferences else { return }
+        SettingsStore.saveCinematic(cinematic, to: preferences, in: modelContext)
+        syncEngineSettings()
+    }
+
+    private func saveStabilization() {
+        guard let preferences else { return }
+        SettingsStore.saveStabilization(
+            stabilizationSettings, to: preferences, in: modelContext
+        )
+        engine.setStabilizationMode(stabilizationSettings.mode)
+    }
+
+    private func changeMode(_ newMode: CameraMode) {
+        guard newMode != engine.mode, !engine.isRecording else { return }
+        isTransitioning = true
+        showStabilizationPanel = false
+        engine.setMode(newMode)
+        Task {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            isTransitioning = false
+        }
+    }
+
+    private func switchCameraWithTransition() {
+        guard !engine.isRecording else { return }
+        isTransitioning = true
+        engine.switchCamera()
+        Task {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            isTransitioning = false
+        }
+    }
+
+    // MARK: Permission flow
+
+    private func ensurePermissionsAndStart() async {
+        permissions.refresh()
+        if permissions.camera == .notDetermined {
+            showPermissionSheet = true
+            return
+        }
+        guard permissions.cameraGranted else { return }
+        // Suhu saat ini menentukan batas kualitas awal (M4).
+        engine.refreshThermalState()
+        if engine.state == .idle {
+            engine.configureSession(
+                mode: .photo,
+                lens: profile.lenses.first(where: { $0.type == .wide })
+            )
+            loadSettingsFromPreferences()
+        }
+        engine.startSession()
+    }
+
+    private var permissionPendingView: some View {
+        VStack(spacing: .dsSpace5) {
+            Spacer()
+            Image(systemName: "camera.fill")
+                .font(.system(size: 64))
+                .foregroundStyle(Color.dsTextMutedOnDark)
+            Text("Izin kamera diperlukan")
+                .font(.dsTitle1)
+                .foregroundStyle(Color.dsTextOnDark)
+            Text("Tanpa akses kamera, LiquidCam tidak bisa menampilkan viewfinder.")
+                .font(.dsBody)
+                .foregroundStyle(Color.dsTextMutedOnDark)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, .dsSpace5)
+            Button("Minta izin kamera") {
+                showPermissionSheet = true
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(Color.dsAccent)
+            .controlSize(.large)
+            Spacer()
+        }
+        .padding(.dsSpace5)
+        .background(Color.dsBackgroundDark)
+    }
+
+    // MARK: Viewfinder
+
+    private var viewfinder: some View {
+        ZStack {
+            previewLayer
+                .ignoresSafeArea()
+                .blurTransition(isTransitioning)
+
+            // Overlay diagnostik (S09) — di atas preview, di bawah kontrol.
+            // M3: nilai EFEKTIF per-mode (override per-mode, else global).
+            if effectiveGrid {
+                GridOverlay()
+                    .ignoresSafeArea()
+            }
+            FocusTargetView(
+                focusPoint: engine.focusPoint,
+                isFocusing: engine.isFocusing,
+                faceRects: engine.mode == .cinematic ? bokeh.faceRects : []
+            )
+            .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                topBar
+                if effectiveLeveler {
+                    LevelerView(
+                        rollDegrees: stabilization.rollDegrees,
+                        pitchDegrees: stabilization.pitchDegrees,
+                        isLevel: stabilization.isLevel,
+                        isHorizon360: stabilization.mode == .horizon360
+                    )
+                    .padding(.top, .dsSpace2)
+                }
+                if effectiveHistogram {
+                    HStack {
+                        HistogramView(histogram: processor.histogram)
+                        Spacer()
+                    }
+                    .padding(.horizontal, .dsSpace4)
+                    .padding(.top, .dsSpace2)
+                }
+                if let note = engine.fallbackNote {
+                    statusChip(text: note, icon: "exclamationmark.triangle.fill", warning: true)
+                        .padding(.top, .dsSpace2)
+                }
+                if let note = engine.thermalNote {
+                    // M4: chip suhu — kualitas diturunkan bertahap saat panas.
+                    statusChip(text: note, icon: "thermometer.sun.fill", warning: true)
+                        .padding(.top, .dsSpace2)
+                }
+                if let note = engine.modeNote {
+                    statusChip(text: note, icon: "info.circle.fill", warning: false)
+                        .padding(.top, .dsSpace2)
+                }
+                if permissions.microphoneDenied {
+                    statusChip(
+                        text: "Mikrofon ditolak — video direkam tanpa suara",
+                        icon: "mic.slash.fill", warning: true
+                    )
+                    .padding(.top, .dsSpace2)
+                }
+                if permissions.photosDenied {
+                    // M4: Foto ditolak — hasil tidak bisa disimpan; viewfinder
+                    // tetap jalan (preview), tapi simpan akan gagal. Banner
+                    // + tombol Buka Pengaturan, bukan layar penuh.
+                    photosDeniedBanner
+                        .padding(.top, .dsSpace2)
+                }
+                Spacer()
+                if let toast = engine.toastMessage {
+                    Text(toast)
+                        .font(.dsFootnote)
+                        .foregroundStyle(Color.dsTextOnDark)
+                        .padding(.horizontal, .dsSpace4)
+                        .padding(.vertical, .dsSpace2)
+                        .background(Color.dsSurfaceDark, in: .rect(cornerRadius: .dsRadiusLG))
+                        .padding(.bottom, .dsSpace3)
+                }
+                sideButtons
+                bottomControls
+            }
+
+            // Error konfigurasi (mis. tidak ada kamera — Simulator):
+            // tampilkan pesannya, bukan preview hitam tanpa penjelasan.
+            if case .error(let message) = engine.state {
+                VStack(spacing: .dsSpace3) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 40))
+                        .foregroundStyle(Color.dsWarningOnDark)
+                    Text(message)
+                        .font(.dsBody)
+                        .foregroundStyle(Color.dsTextOnDark)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, .dsSpace5)
+                }
+            }
+        }
+        .background(Color.dsBackgroundDark)
+    }
+
+    /// Preview: olahan (MTKView, bokeh/filter/MGC) bila pemrosesan aktif,
+    /// else preview standar (AVCaptureVideoPreviewLayer, nol overhead).
+    @ViewBuilder
+    private var previewLayer: some View {
+        if engine.useProcessedPreview {
+            ProcessedPreviewView(
+                processor: engine.processor,
+                rotationDegrees: previewRotationDegrees,
+                onTap: { point in engine.focusAt(viewPoint: point) }
+            )
+        } else {
+            CameraPreviewView(
+                session: engine.session,
+                mirrorEnabled: engine.mirrorEnabled,
+                isFrontCamera: engine.isFrontCamera,
+                rotationDegrees: previewRotationDegrees,
+                onTap: { devicePoint, viewPoint in
+                    engine.focusAtDevicePoint(devicePoint, viewPoint: viewPoint)
+                }
+            )
+        }
+    }
+
+    /// Rotasi koreksi preview untuk Soft EIS / Horizon Lock (gyro).
+    /// Hardware mode: 0 (stabilisasi AVFoundation yang bekerja).
+    private var previewRotationDegrees: Double {
+        switch stabilization.mode {
+        case .softEIS, .horizon45, .horizon360:
+            return stabilization.horizonRotationDegrees
+        case .hardware:
+            return 0
+        }
+    }
+
+    private var topBar: some View {
+        HStack {
+            statusChip(
+                text: engine.state == .ready
+                    ? "\(engine.resolutionLabel) · \(engine.fps) fps"
+                    : "Menyiapkan kamera…",
+                icon: nil, warning: false
+            )
+            Spacer()
+            if engine.isRecording {
+                recordingChip
+            }
+            statusChip(
+                text: effectiveEngine == .ai ? "AI penuh" : "Mode Lite",
+                icon: nil, warning: false
+            )
+            Button {
+                showDiagnostics = true
+            } label: {
+                Image(systemName: "chart.bar.fill")
+                    .font(.system(size: 16))
+            }
+            .buttonStyle(GlassCircleButtonStyle(diameter: 36, clarity: glassClarity))
+            .accessibilityLabel("Diagnostik dan laporan kemampuan kamera")
+            Button {
+                showSettings = true
+            } label: {
+                Image(systemName: "gearshape.fill")
+                    .font(.system(size: 16))
+            }
+            .buttonStyle(GlassCircleButtonStyle(diameter: 36, clarity: glassClarity))
+            .accessibilityLabel("Pengaturan Liquid Glass dan Mirror")
+        }
+        .padding(.horizontal, .dsSpace4)
+        .padding(.top, .dsSpace2)
+    }
+
+    /// Tombol samping kanan: ganti kamera, Mirror (depan saja), stabilisasi.
+    private var sideButtons: some View {
+        HStack {
+            Spacer()
+            VStack(spacing: .dsSpace3) {
+                Button {
+                    switchCameraWithTransition()
+                } label: {
+                    Image(systemName: "camera.rotate.fill")
+                        .font(.system(size: 18))
+                }
+                .buttonStyle(GlassCircleButtonStyle(diameter: 44, clarity: glassClarity))
+                .disabled(engine.isRecording)
+                .accessibilityLabel("Ganti kamera depan atau belakang")
+                if engine.isFrontCamera {
+                    Button {
+                        guard let preferences else { return }
+                        preferences.mirrorEnabled.toggle()
+                        SettingsStore.save(preferences, in: modelContext)
+                        engine.setMirrorEnabled(preferences.mirrorEnabled)
+                    } label: {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 18))
+                    }
+                    .buttonStyle(GlassCircleButtonStyle(
+                        diameter: 44,
+                        isActive: engine.mirrorEnabled,
+                        clarity: glassClarity
+                    ))
+                    .accessibilityLabel(
+                        "Cerminkan foto depan, \(engine.mirrorEnabled ? "aktif" : "nonaktif")"
+                    )
+                }
+                Button {
+                    showStabilizationPanel.toggle()
+                } label: {
+                    Image(systemName: "gyroscope")
+                        .font(.system(size: 18))
+                }
+                .buttonStyle(GlassCircleButtonStyle(
+                    diameter: 44,
+                    isActive: showStabilizationPanel,
+                    clarity: glassClarity
+                ))
+                .accessibilityLabel("Pengaturan stabilisasi")
+            }
+            .padding(.trailing, .dsSpace4)
+        }
+    }
+
+    private var recordingChip: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(Color.dsDangerOnDark)
+                .frame(width: 8, height: 8)
+                .opacity(engine.isRecording && blink ? 0.25 : 1)
+            Text(formattedElapsed)
+                .font(.dsMono)
+                .foregroundStyle(Color.dsTextOnDark)
+        }
+        .padding(.horizontal, .dsSpace3)
+        .frame(height: 28)
+        .background(Color.dsGlassDark, in: .capsule)
+    }
+
+    /// Banner saat akses Foto ditolak (M4): hasil jepretan/rekaman tidak
+    /// bisa disimpan ke Photos sampai izin dinyalakan. Viewfinder tetap
+    /// jalan — yang diblokir hanya penyimpanan, bukan preview.
+    private var photosDeniedBanner: some View {
+        HStack(spacing: .dsSpace2) {
+            Image(systemName: "photo.slash.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(Color.dsWarningOnDark)
+            Text("Akses Foto ditolak — hasil tidak bisa disimpan")
+                .font(.dsCaption)
+                .foregroundStyle(Color.dsWarningOnDark)
+                .lineLimit(1)
+            Button("Buka Pengaturan") {
+                permissions.openSettings()
+            }
+            .font(.dsCaption)
+            .fontWeight(.semibold)
+            .foregroundStyle(Color.dsTextOnDark)
+        }
+        .padding(.horizontal, .dsSpace3)
+        .frame(height: 28)
+        .background(Color.dsGlassDark, in: .capsule)
+    }
+
+    private func statusChip(text: String, icon: String?, warning: Bool) -> some View {
+        HStack(spacing: 6) {
+            if let icon {
+                Image(systemName: icon)
+                    .font(.system(size: 12))
+                    .foregroundStyle(warning ? Color.dsWarningOnDark : Color.dsTextOnDark)
+            }
+            Text(text)
+                .font(.dsCaption)
+                .foregroundStyle(warning ? Color.dsWarningOnDark : Color.dsTextOnDark)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, .dsSpace3)
+        .frame(height: 28)
+        .background(Color.dsGlassDark, in: .capsule)
+    }
+
+    private var glassClarity: Double {
+        let userClarity = preferences?.glassClarity ?? 0.75
+        // Kaca hemat daya (Mode Lite dari audit S01): kejernihan dibatasi
+        // 0,5 — blur lebih ringan, hemat daya (M2 menutup catatan M1).
+        if profile.glassQuality == .powerSaving {
+            return min(userClarity, 0.5)
+        }
+        return userClarity
+    }
+
+    // MARK: - Kontrol bawah
+
+    private var bottomControls: some View {
+        VStack(spacing: .dsSpace4) {
+            modePanel
+            HStack {
+                Spacer()
+                ZoomWheel(
+                    factor: Binding(
+                        get: { engine.zoomFactor },
+                        set: { engine.setZoomFactor($0) }
+                    ),
+                    range: engine.zoomRange,
+                    hasUltrawide: profile.lenses.contains(where: { $0.type == .ultrawide }),
+                    curve: preferences.map { SettingsStore.zoomCurve(of: $0) } ?? ZoomCurve(),
+                    onUltrawideTap: { engine.switchToUltrawide() },
+                    clarity: glassClarity
+                )
+                .disabled(engine.state != .ready)
+            }
+            .padding(.trailing, .dsSpace4)
+            ModeCarousel(
+                selected: Binding(
+                    get: { engine.mode },
+                    set: { changeMode($0) }
+                ),
+                supportedModes: engine.supportedModes(),
+                isRecording: engine.isRecording,
+                clarity: glassClarity
+            )
+            .padding(.horizontal, .dsSpace4)
+            shutterButton
+                .padding(.bottom, .dsSpace7)
+        }
+    }
+
+    /// Panel konteks per mode (di atas roda zoom).
+    @ViewBuilder
+    private var modePanel: some View {
+        if showStabilizationPanel {
+            StabilizationPanel(
+                mode: Binding(
+                    get: { stabilizationSettings.mode },
+                    set: {
+                        stabilizationSettings.mode = $0
+                        saveStabilization()
+                    }
+                ),
+                hasGyroscope: profile.hasGyroscope,
+                hasOIS: profile.hasOIS,
+                clarity: glassClarity
+            )
+            .padding(.horizontal, .dsSpace4)
+        } else {
+            switch engine.mode {
+            case .cinematic:
+                CinematicPanel(
+                    settings: Binding(
+                        get: { cinematic },
+                        set: {
+                            cinematic = $0
+                            saveCinematic()
+                        }
+                    ),
+                    effectiveEngine: effectiveEngine,
+                    isLite: isLiteTier,
+                    measuredFPS: bokeh.measuredFPS,
+                    segmentationWidth: bokeh.segmentationWidth,
+                    isDegraded: bokeh.isDegraded,
+                    bokehError: bokeh.lastError,
+                    clarity: glassClarity,
+                    onEngineChange: { tier in
+                        guard let preferences else { return }
+                        preferences.engineOverride = tier
+                        SettingsStore.save(preferences, in: modelContext)
+                        syncEngineSettings()
+                    },
+                    onCenterFocus: { engine.focusAtCenter() }
+                )
+                .padding(.horizontal, .dsSpace4)
+            case .pro:
+                if let limits = engine.proLimits {
+                    ProPanel(
+                        settings: Binding(
+                            get: { proSettings },
+                            set: { proSettings = $0 }
+                        ),
+                        limits: limits,
+                        clampedFields: engine.clampedProFields,
+                        clarity: glassClarity,
+                        onApply: { engine.applyProSettings($0) },
+                        onReset: {
+                            engine.resetProToAuto()
+                            proSettings = ProSettings()
+                        }
+                    )
+                    .padding(.horizontal, .dsSpace4)
+                }
+            case .filter:
+                FilterPicker(
+                    selected: Binding(
+                        get: { selectedFilter },
+                        set: {
+                            selectedFilter = $0
+                            if let preferences {
+                                SettingsStore.saveFilter(
+                                    $0, for: .filter,
+                                    in: preferences, context: modelContext
+                                )
+                            }
+                            syncEngineSettings()
+                        }
+                    ),
+                    isLite: isLiteTier,
+                    frameProvider: { engine.processor.latestImage },
+                    onSelect: { _ in }
+                )
+                .padding(.horizontal, .dsSpace4)
+            default:
+                EmptyView()
+            }
+        }
+    }
+
+    private var shutterButton: some View {
+        Button(action: shutterTapped) {
+            ZStack {
+                Circle()
+                    .stroke(Color.white, lineWidth: 4)
+                    .frame(width: shutterDiameter, height: shutterDiameter)
+                if engine.mode.isVideoMode {
+                    if engine.isRecording {
+                        RoundedRectangle(cornerRadius: 8)
+                            .fill(Color.dsDanger)
+                            .frame(width: 28, height: 28)
+                    } else {
+                        Circle()
+                            .fill(Color.dsDanger)
+                            .frame(width: 56, height: 56)
+                    }
+                } else {
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 56, height: 56)
+                }
+            }
+        }
+        .disabled(engine.state != .ready || engine.captureInProgress)
+        .accessibilityLabel(
+            engine.mode.isVideoMode
+                ? (engine.isRecording ? "Berhenti merekam" : "Mulai merekam")
+                : "Ambil foto"
+        )
+    }
+
+    /// Ø64 saat panel Pro/Filter aktif (memberi ruang), else Ø72.
+    private var shutterDiameter: CGFloat {
+        engine.mode == .pro || engine.mode == .filter ? 64 : 72
+    }
+
+    private func shutterTapped() {
+        if engine.mode.isVideoMode {
+            if engine.isRecording {
+                engine.stopRecording()
+            } else {
+                engine.startRecording()
+            }
+        } else {
+            engine.capturePhoto()
+        }
+    }
+
+    private var formattedElapsed: String {
+        guard let start = engine.recordingStartedAt else { return "00:00" }
+        let elapsed = Int(now.timeIntervalSince(start))
+        return String(format: "%02d:%02d", elapsed / 60, elapsed % 60)
+    }
+}
+
+// MARK: - Preview (UIViewRepresentable)
+
+struct CameraPreviewView: UIViewRepresentable {
+    let session: AVCaptureSession
+    var mirrorEnabled: Bool = false
+    var isFrontCamera: Bool = false
+    /// Rotasi koreksi preview (derajat) untuk Soft EIS / Horizon Lock —
+    /// diputar berlawanan arah miring supaya horizon tampak level.
+    /// TANDA rotasi harus diverifikasi di perangkat (lihat build-log M2).
+    var rotationDegrees: Double = 0
+    /// Dipanggil dengan (devicePoint, viewPoint ternormalisasi).
+    var onTap: ((CGPoint, CGPoint) -> Void)?
+
+    func makeUIView(context: Context) -> PreviewView {
+        let view = PreviewView()
+        view.videoPreviewLayer.session = session
+        view.videoPreviewLayer.videoGravity = .resizeAspectFill
+        let tap = UITapGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleTap(_:))
+        )
+        view.addGestureRecognizer(tap)
+        return view
+    }
+
+    func updateUIView(_ uiView: PreviewView, context: Context) {
+        context.coordinator.onTap = onTap
+        // Mirror preview kamera depan (isVideoMirrored pada koneksi layer).
+        uiView.videoPreviewLayer.connection?.isVideoMirrored =
+            mirrorEnabled && isFrontCamera
+        // Rotasi koreksi Soft EIS / Horizon (di sekitar tengah view) +
+        // sedikit zoom untuk menutup sudut kosong.
+        if rotationDegrees != 0 {
+            let radians = CGFloat(rotationDegrees) * .pi / 180
+            let cornerScale = 1 + 0.15 * min(abs(rotationDegrees) / 45, 1)
+            uiView.transform = CGAffineTransform(rotationAngle: radians)
+                .scaledBy(x: cornerScale, y: cornerScale)
+        } else {
+            uiView.transform = .identity
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onTap: onTap)
+    }
+
+    final class Coordinator: NSObject {
+        var onTap: ((CGPoint, CGPoint) -> Void)?
+
+        init(onTap: ((CGPoint, CGPoint) -> Void)?) {
+            self.onTap = onTap
+        }
+
+        @objc func handleTap(_ gesture: UITapGestureRecognizer) {
+            guard let view = gesture.view as? PreviewView else { return }
+            let location = gesture.location(in: view)
+            let bounds = view.bounds
+            guard bounds.width > 0, bounds.height > 0 else { return }
+            let viewPoint = CGPoint(
+                x: location.x / bounds.width,
+                y: location.y / bounds.height
+            )
+            // Konversi tepat via layer (memperhitungkan aspect-fill crop).
+            let devicePoint = view.videoPreviewLayer
+                .captureDevicePointConverted(fromLayerPoint: location)
+            onTap?(devicePoint, viewPoint)
+        }
+    }
+}
+
+final class PreviewView: UIView {
+    override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
+
+    var videoPreviewLayer: AVCaptureVideoPreviewLayer {
+        // swiftlint:disable:next force_cast
+        layer as! AVCaptureVideoPreviewLayer
+    }
+}
