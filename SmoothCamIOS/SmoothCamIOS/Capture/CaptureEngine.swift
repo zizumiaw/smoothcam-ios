@@ -1,0 +1,1221 @@
+// CaptureEngine.swift — S02 viewfinder: AVCaptureSession + foto + video.
+//
+// M2: 8 mode penuh (S03) + Pro 5 kontrol (S05) + Filter 8 (S06) +
+// Cinematic/bokeh (S04) + stabilisasi gyro/Horizon (S07) + roda zoom &
+// pindah lensa (S08) + Mirror + ganti kamera + session queue khusus.
+//
+// M4: thermal graceful-degradation — dengarkan ProcessInfo.thermalState;
+// saat panas, kualitas turun bertahap (4K/60 → 4K/30 → 1080p/60) dengan
+// chip pemberitahuan di viewfinder, dan pulih saat suhu turun. TIDAK
+// pernah memaksa 4K/60 buta; rekonfigurasi TIDAK dilakukan di tengah
+// rekaman (ditunda sampai rekaman selesai).
+//
+// M1: Photo/Video saja, format 4K/60 jujur, stabilisasi hardware.
+// M2 memindahkan start/stop sesi ke session queue khusus (pola AVCam) —
+// catatan keterbatasan M1 sudah ditutup di sini.
+//
+// CATATAN JUJUR (bukan klaim):
+// - Filter/bokeh/MGC tampil LIVE di preview olahan dan dibakar ke FOTO.
+//   Ke VIDEO rekaman, efek dibakar via pipeline AVAssetWriter (M3 —
+//   VideoRecordingPipeline) bila mode butuh efek; bila tidak, rekaman
+//   tetap memakai AVCaptureMovieFileOutput (juga fallback bila pipeline
+//   gagal start).
+// - Time-Lapse: rekam 2 fps (selang 0,5 dtk) → putar 15x di 30 fps.
+// - Slo-Mo: rekam 120/240 fps; putar lambat di review sheet (M3).
+// - Pindah lensa mulus saat merekam hanya bila virtual Triple/DualCamera
+//   tersedia (audit S01); bila tidak, fallback zoom digital (tidak putus
+//   rekaman) atau ganti perangkat fisik saat tidak merekam.
+
+import AVFoundation
+import Foundation
+import Photos
+import SwiftData
+import UIKit
+
+/// Item yang ditampilkan ReviewSheet (S11) setelah jepret/rekam.
+/// videoURL adalah file temp rekaman — dihapus setelah sheet ditutup
+/// (file aslinya sudah aman di Photos).
+struct ReviewItem: Identifiable {
+    let id = UUID()
+    let session: CaptureSession
+    let image: UIImage?
+    let videoURL: URL?
+    /// True bila video direkam via pipeline AVAssetWriter (M3 — efek dibakar).
+    let pipelineUsed: Bool
+    /// Catatan pipeline (mis. degradasi / tanpa audio) untuk ReviewSheet.
+    let pipelineNote: String?
+
+    init(
+        session: CaptureSession, image: UIImage? = nil, videoURL: URL? = nil,
+        pipelineUsed: Bool = false, pipelineNote: String? = nil
+    ) {
+        self.session = session
+        self.image = image
+        self.videoURL = videoURL
+        self.pipelineUsed = pipelineUsed
+        self.pipelineNote = pipelineNote
+    }
+}
+
+/// Batas kualitas dari suhu perangkat (M4 — thermal graceful-degradation).
+/// Tangga: penuh (nominal/fair) → 4K/30 (serious) → 1080p/60 (critical).
+/// Angka ini mengikuti ProcessInfo.thermalState sistem; iOS sendiri juga
+/// bisa men-throttle — tangga ini menurunkan beban SEBELUM sistem memaksa.
+enum ThermalCap: Equatable {
+    /// Kualitas penuh hasil format selection (4K/60 bila didukung).
+    case full
+    /// Perangkat panas: pertahankan 4K, turunkan fps ke 30.
+    case fps30
+    /// Perangkat sangat panas: turunkan resolusi ke 1080p/60.
+    case resolution1080p60
+
+    static func cap(for state: ProcessInfo.ThermalState) -> ThermalCap {
+        switch state {
+        case .nominal, .fair:
+            return .full
+        case .serious:
+            return .fps30
+        case .critical:
+            return .resolution1080p60
+        @unknown default:
+            return .full
+        }
+    }
+
+    /// Pesan toast saat batas BERUBAH (nil bila kembali ke penuh —
+    /// pemulihan punya pesannya sendiri di CaptureEngine).
+    var changeToast: String? {
+        switch self {
+        case .full:
+            return nil
+        case .fps30:
+            return "Perangkat mulai panas — kualitas diturunkan sementara."
+        case .resolution1080p60:
+            return "Perangkat sangat panas — kualitas diturunkan ke 1080p/60."
+        }
+    }
+
+    /// Awalan chip thermal di viewfinder ("sangat panas" vs "panas").
+    var chipPrefix: String? {
+        switch self {
+        case .full:
+            return nil
+        case .fps30:
+            return "Perangkat panas"
+        case .resolution1080p60:
+            return "Perangkat sangat panas"
+        }
+    }
+}
+
+/// Pembungkus Sendable untuk AVCaptureSession supaya bisa dipakai dari
+/// session queue di bawah Swift 6 strict concurrency.
+private final class SessionBox: @unchecked Sendable {
+    let session: AVCaptureSession
+    init(_ session: AVCaptureSession) { self.session = session }
+}
+
+@MainActor
+final class CaptureEngine: NSObject, ObservableObject {
+    enum EngineState: Equatable {
+        case idle, configuring, ready
+        case error(String)
+    }
+
+    // MARK: Published (dibaca CameraView / ReviewSheet / panel)
+
+    @Published private(set) var state: EngineState = .idle
+    @Published private(set) var mode: CameraMode = .photo
+    @Published private(set) var isRecording = false
+    @Published private(set) var recordingStartedAt: Date?
+    @Published private(set) var resolutionLabel = ""
+    @Published private(set) var fps = 0
+    /// Catatan fallback format, mis. "4K/60 tidak didukung — memakai 1080p/60".
+    @Published private(set) var fallbackNote: String?
+    @Published private(set) var captureInProgress = false
+    @Published var reviewItem: ReviewItem?
+    @Published var toastMessage: String?
+
+    // M2 — state baru.
+    @Published private(set) var isFrontCamera = false
+    @Published private(set) var mirrorEnabled = false
+    @Published private(set) var useProcessedPreview = false
+    @Published private(set) var proLimits: ProLimits?
+    @Published private(set) var clampedProFields: [String] = []
+    @Published private(set) var activeFilter: FilterID = .natural
+    @Published private(set) var zoomFactor: Double = 1.0
+    @Published private(set) var zoomRange: ClosedRange<Double> = 0.5...10
+    /// Titik fokus terakhir (koordinat view 0–1) untuk overlay FocusTarget.
+    @Published private(set) var focusPoint: CGPoint?
+    @Published private(set) var isFocusing = false
+    /// Catatan mode, mis. "Selang 0,5 dtk · 15×" (Time-Lapse).
+    @Published private(set) var modeNote: String?
+    // M3 — state pipeline video + kontinuitas tracking.
+    /// True bila rekaman terakhir memakai pipeline AVAssetWriter.
+    @Published private(set) var lastRecordingUsedPipeline = false
+    /// Statistik pipeline rekaman terakhir (frame drop / degradasi).
+    @Published private(set) var lastPipelineStats: VideoPipelineStats?
+    /// Catatan pipeline rekaman terakhir (degradasi / tanpa audio).
+    @Published private(set) var lastPipelineNote: String?
+    // M4 — thermal graceful-degradation.
+    /// Batas kualitas aktif dari suhu perangkat (ProcessInfo.thermalState).
+    @Published private(set) var thermalCap: ThermalCap = .full
+    /// Chip viewfinder saat panas, mis. "Perangkat panas — memakai 4K/30".
+    /// Nil bila kualitas penuh. Menggantikan fallbackNote saat panas supaya
+    /// tidak ada dua chip dengan isi yang sama.
+    @Published private(set) var thermalNote: String?
+
+    let session = AVCaptureSession()
+    let stabilization = StabilizationEngine()
+    let zoomController = ZoomController()
+    let processor = VideoFrameProcessor()
+
+    // MARK: Private
+
+    private let photoOutput = AVCapturePhotoOutput()
+    private let movieOutput = AVCaptureMovieFileOutput()
+    private var videoDataOutput: AVCaptureVideoDataOutput?
+    /// Output audio mikrofon untuk pipeline AVAssetWriter (M3). Ditambahkan
+    /// ke sesi untuk mode video (kecuali Time-Lapse); delegate baru disetel
+    /// saat merekam via pipeline — di luar itu buffer dibuang.
+    private var audioDataOutput: AVCaptureAudioDataOutput?
+    /// Pipeline AVAssetWriter (M3): menulis frame olahan + audio.
+    private let recordingPipeline = VideoRecordingPipeline()
+    /// True saat rekaman berjalan via pipeline (bukan MovieFileOutput).
+    private var pipelineRecording = false
+    /// Dimensi sensor format aktif (landscape, mis. 3840×2160) — dipakai
+    /// pipeline untuk ukuran video potret (dibalik: 2160×3840).
+    private var videoDimensions = CGSize(width: 3840, height: 2160)
+    /// Snapshot tracking lintas ganti lensa (M3 — FaceTrackingContinuity).
+    private var trackingContinuity = FaceTrackingContinuity()
+    private let store: CaptureStore
+    private let profile: DeviceProfile?
+    private var currentLens: Lens?
+    private var videoDevice: AVCaptureDevice?
+    private var recordingMode: CameraMode = .photo
+    /// File temp video terakhir — dipegang terpisah dari reviewItem, karena
+    /// reviewItem sudah nil saat onDismiss sheet terpanggil.
+    private var pendingVideoURL: URL?
+    /// Antrean khusus sesi (pola AVCam) — start/stop tidak blokir UI.
+    private let sessionQueue = DispatchQueue(
+        label: "com.xel.liquidcam.session", qos: .userInitiated
+    )
+    private let sessionBox: SessionBox
+    private var cinematicSettings = CinematicSettings()
+    private var proSettings = ProSettings()
+    private var isLiteTier: Bool = false
+    /// True bila suhu berubah saat merekam — rekonfigurasi thermal ditunda
+    /// sampai rekaman selesai (M4).
+    private var pendingThermalReconfigure = false
+
+    init(store: CaptureStore, profile: DeviceProfile?) {
+        self.store = store
+        self.profile = profile
+        self.isLiteTier = profile?.recommendedEngine == .lite
+        super.init()
+        // sessionBox memakai self.session — baru boleh setelah super.init().
+        self.sessionBox = SessionBox(session)
+        stabilization.rotationHandler = { [weak self] degrees in
+            self?.applyHorizonRotation(degrees)
+        }
+    }
+
+    // MARK: - Pengaturan dari luar (CameraView / panel)
+
+    /// Dipanggil CameraView saat preferensi berubah (cinematic, filter,
+    /// histogram, engine, kurva zoom). Menerapkan ke processor + engine.
+    func updateSettings(
+        cinematic: CinematicSettings,
+        filter: FilterID,
+        histogramEnabled: Bool,
+        effectiveEngine: EngineTier,
+        zoomCurve: ZoomCurve
+    ) {
+        cinematicSettings = cinematic
+        var cinematic = cinematic
+        cinematic.engine = effectiveEngine
+        processor.cinematic = cinematic
+        processor.mode = mode
+        processor.activeFilter = filter
+        processor.isLite = isLiteTier
+        processor.histogramEnabled = histogramEnabled
+        processor.isFrontCamera = isFrontCamera
+        processor.mirrorEnabled = mirrorEnabled
+        zoomController.curve = zoomCurve
+        activeFilter = filter
+        // Bila kebutuhan pemrosesan berubah (mis. masuk mode Cinematic /
+        // histogram dinyalakan), sesi harus direkonfigurasi supaya
+        // videoDataOutput ditambah/dihapus. Tidak saat merekam.
+        if refreshProcessingFlag(), state == .ready, !isRecording {
+            configureSession(mode: mode, lens: currentLens)
+        }
+    }
+
+    /// Mode stabilisasi (S07) — diterapkan ke koneksi + gyro.
+    func setStabilizationMode(_ newMode: StabilizationMode) {
+        stabilization.setMode(newMode)
+        applyStabilizationToConnection()
+        if newMode == .hardware {
+            // Kembali ke hardware: putar video kembali ke 0°.
+            if let connection = movieOutput.connection(with: .video) {
+                connection.videoRotationAngle = 0
+            }
+        }
+    }
+
+    /// Mirror (S10) — hanya berlaku kamera depan.
+    func setMirrorEnabled(_ enabled: Bool) {
+        mirrorEnabled = enabled
+        processor.mirrorEnabled = enabled
+        applyMirrorToConnection()
+    }
+
+    // MARK: - Thermal graceful-degradation (M4)
+
+    /// Baca suhu saat ini dan terapkan batasnya. Dipanggil saat viewfinder
+    /// muncul (CameraView.ensurePermissionsAndStart) + tiap notifikasi
+    /// ProcessInfo.thermalStateDidChangeNotification (CameraView.onReceive).
+    func refreshThermalState() {
+        applyThermalState(ProcessInfo.processInfo.thermalState)
+    }
+
+    /// Terapkan batas kualitas dari suhu perangkat. Bila suhu berubah saat
+    /// merekam, rekonfigurasi DITUNDA sampai rekaman selesai — sesi tidak
+    /// boleh direkonfigurasi di tengah rekaman (akan memutus file).
+    /// Pemulihan ke penuh juga otomatis saat suhu turun.
+    func applyThermalState(_ state: ProcessInfo.ThermalState) {
+        let newCap = ThermalCap.cap(for: state)
+        guard newCap != thermalCap else { return }
+        let wasDegraded = thermalCap != .full
+        thermalCap = newCap
+        if newCap == .full {
+            thermalNote = nil
+            if wasDegraded {
+                toastMessage = "Suhu perangkat normal — kualitas penuh dipulihkan."
+            }
+        } else {
+            toastMessage = newCap.changeToast
+        }
+        if isRecording {
+            pendingThermalReconfigure = true
+            return
+        }
+        if self.state == .ready {
+            configureSession(mode: mode, lens: currentLens)
+        }
+    }
+
+    /// Terapkan rekonfigurasi thermal yang tertunda (dipanggil setelah
+    /// rekaman selesai, di kedua jalur simpan video).
+    private func applyPendingThermalReconfigureIfNeeded() {
+        guard pendingThermalReconfigure, !isRecording, state == .ready else {
+            return
+        }
+        pendingThermalReconfigure = false
+        configureSession(mode: mode, lens: currentLens)
+    }
+
+    // MARK: Configure (arsitektur: configureSession(mode:lens:))
+
+    func configureSession(mode: CameraMode, lens: Lens?) {
+        self.mode = mode
+        self.currentLens = lens
+        self.isFrontCamera = lens?.type == .front
+        state = .configuring
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
+        session.sessionPreset = .inputPriority
+
+        for input in session.inputs { session.removeInput(input) }
+        for output in session.outputs { session.removeOutput(output) }
+        videoDataOutput = nil
+
+        // Kemampuan zoom/lensa dari discovery session (bukan asumsi model).
+        let discovery = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [
+                .builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera,
+                .builtInUltraWideCamera, .builtInWideAngleCamera,
+                .builtInTelephotoCamera, .builtInTrueDepthCamera,
+            ],
+            mediaType: .video,
+            position: .unspecified
+        )
+        let capability = ZoomCapability.detect(from: discovery.devices)
+        zoomController.updateCapability(capability)
+        zoomRange = zoomController.range
+
+        // Perangkat: virtual Triple/DualCamera bila ada (pindah lensa mulus),
+        // else perangkat fisik per lensa.
+        let position: AVCaptureDevice.Position = isFrontCamera ? .front : .back
+        let device: AVCaptureDevice? = {
+            if !isFrontCamera, let virtual = capability.virtualDeviceType {
+                return AVCaptureDevice.default(virtual, for: .video, position: .back)
+            }
+            let type: AVCaptureDevice.DeviceType = {
+                switch lens?.type {
+                case .ultrawide: return .builtInUltraWideCamera
+                case .tele: return .builtInTelephotoCamera
+                case .front: return .builtInTrueDepthCamera
+                default: return .builtInWideAngleCamera
+                }
+            }()
+            return AVCaptureDevice.default(type, for: .video, position: position)
+                ?? AVCaptureDevice.default(for: .video)
+        }()
+        guard let device else {
+            state = .error("Tidak ada kamera yang tersedia di perangkat ini.")
+            return
+        }
+        videoDevice = device
+
+        do {
+            let input = try AVCaptureDeviceInput(device: device)
+            guard session.canAddInput(input) else {
+                state = .error("Tidak dapat menambahkan input kamera.")
+                return
+            }
+            session.addInput(input)
+        } catch {
+            state = .error("Tidak dapat membuka kamera: \(error.localizedDescription)")
+            return
+        }
+
+        // Mikrofon — best-effort; video tanpa audio tetap bisa direkam.
+        // Time-Lapse tidak memakai audio (frame 2 fps).
+        if mode != .timeLapse,
+           let audioDevice = AVCaptureDevice.default(for: .audio),
+           let audioInput = try? AVCaptureDeviceInput(device: audioDevice),
+           session.canAddInput(audioInput) {
+            session.addInput(audioInput)
+        }
+
+        // Format per mode (M4: dibatasi thermalCap aktif — 4K/60 tidak
+        // pernah dipaksa saat perangkat panas).
+        let (format, fpsValue, note) = Self.format(
+            for: device, mode: mode, thermalCap: thermalCap
+        )
+        do {
+            try device.lockForConfiguration()
+            device.activeFormat = format
+            let frameDuration: CMTime
+            switch mode {
+            case .timeLapse:
+                // Rekam 2 fps (selang 0,5 dtk) → putar 15x di 30 fps.
+                frameDuration = CMTime(value: 1, timescale: 2)
+            case .slowMotion:
+                frameDuration = CMTime(value: 1, timescale: CMTimeScale(fpsValue))
+            default:
+                frameDuration = CMTime(value: 1, timescale: CMTimeScale(fpsValue))
+            }
+            device.activeVideoMinFrameDuration = frameDuration
+            device.activeVideoMaxFrameDuration = frameDuration
+            // Zoom awal: 1.0x (atau 0.5x bila lensa ultrawide dipilih).
+            let startZoom = lens?.type == .ultrawide ? 0.5 : 1.0
+            device.videoZoomFactor = CGFloat(
+                min(max(startZoom, zoomRange.lowerBound), zoomRange.upperBound)
+            )
+            zoomFactor = Double(device.videoZoomFactor)
+            // Rentang zoom dari perangkat AKTIF (lebih akurat dari capability
+            // discovery — mis. kamera depan min 1.0x walau belakang 0.5x).
+            zoomRange = Double(device.minAvailableVideoZoomFactor)
+                ...Double(device.maxAvailableVideoZoomFactor)
+            device.unlockForConfiguration()
+        } catch {
+            state = .error("Tidak dapat mengatur format kamera: \(error.localizedDescription)")
+            return
+        }
+        proLimits = ProLimits.from(device: device)
+
+        if session.canAddOutput(photoOutput) {
+            session.addOutput(photoOutput)
+            photoOutput.isHighResolutionCaptureEnabled = true
+        }
+        if session.canAddOutput(movieOutput) {
+            session.addOutput(movieOutput)
+        }
+
+        // Jalur pemrosesan frame (bokeh/filter/histogram/MGC) bila perlu.
+        refreshProcessingFlag()
+        if useProcessedPreview {
+            let output = processor.makeOutput()
+            if session.canAddOutput(output) {
+                session.addOutput(output)
+                output.connection(with: .video)?.videoOrientation = .portrait
+                videoDataOutput = output
+            }
+        }
+
+        // Output audio untuk pipeline AVAssetWriter (M3): hanya mode video
+        // (kecuali Time-Lapse yang tanpa audio). Delegate disetel saat
+        // merekam via pipeline; di luar itu output ini diam (buffer dibuang).
+        // MovieFileOutput tidak terganggu — ia tetap mengambil audio dari
+        // input mikrofon yang sama.
+        audioDataOutput = nil
+        if mode.isVideoMode, mode != .timeLapse {
+            let audioOutput = AVCaptureAudioDataOutput()
+            if session.canAddOutput(audioOutput) {
+                session.addOutput(audioOutput)
+                audioDataOutput = audioOutput
+            }
+        }
+
+        applyStabilizationToConnection()
+        applyMirrorToConnection()
+        if let connection = movieOutput.connection(with: .video) {
+            connection.videoOrientation = .portrait
+        }
+
+        let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+        videoDimensions = CGSize(width: CGFloat(dims.width), height: CGFloat(dims.height))
+        resolutionLabel = "\(dims.width)x\(dims.height)"
+        fps = Int(fpsValue)
+        if thermalCap == .full {
+            fallbackNote = note
+            thermalNote = nil
+        } else {
+            // Saat panas, catatan format tampil sebagai chip thermal saja
+            // (bukan dua chip dengan isi yang sama).
+            fallbackNote = nil
+            thermalNote = note ?? "\(thermalCap.chipPrefix ?? "Perangkat panas") — memakai \(resolutionLabel) · \(fps) fps"
+        }
+        modeNote = Self.modeNote(for: mode, fps: fpsValue)
+        state = .ready
+        // Motion jalan selama viewfinder aktif (leveler butuh attitude di
+        // semua mode stabilisasi, termasuk Hardware).
+        stabilization.startMotion()
+    }
+
+    /// Pilih format terbaik per mode.
+    /// - Time-Lapse: 1080p/30 atau 4K/30 (frame duration diatur 0,5 dtk).
+    /// - Slo-Mo: format high-frame-rate (240, else 120 fps). Slo-Mo TIDAK
+    ///   dibatasi thermal (burst singkat) — hanya fallback-nya yang ikut
+    ///   thermalCap bila perangkat tanpa high-frame-rate.
+    /// - Lainnya: bestFormat M1 (4K/60 → 1080p/60 → 4K/30 → tertinggi),
+    ///   dibatasi thermalCap (M4): serious → 4K/30, critical → 1080p/60.
+    private static func format(
+        for device: AVCaptureDevice, mode: CameraMode,
+        thermalCap: ThermalCap = .full
+    ) -> (AVCaptureDevice.Format, Double, String?) {
+        switch mode {
+        case .slowMotion:
+            return bestSlowMotionFormat(for: device, thermalCap: thermalCap)
+        case .timeLapse:
+            return bestFormat(for: device, thermalCap: thermalCap)
+        default:
+            return bestFormat(for: device, thermalCap: thermalCap)
+        }
+    }
+
+    private static func modeNote(for mode: CameraMode, fps: Double) -> String? {
+        switch mode {
+        case .timeLapse:
+            return "Selang 0,5 dtk · putar 15×"
+        case .slowMotion:
+            return "Rekam \(Int(fps)) fps · putar lambat di review"
+        case .cinematic:
+            return "Bokeh live · ketuk subjek untuk rack focus"
+        default:
+            return nil
+        }
+    }
+
+    /// Pilih format terbaik: 4K/60 → 1080p/60 → 4K/30 → resolusi tertinggi.
+    /// Mengembalikan (format, fps, catatan fallback atau nil).
+    /// M4 — thermalCap membatasi tangga: serious (.fps30) melewati semua
+    /// format 60 fps (4K dipertahankan di 30 fps); critical
+    /// (.resolution1080p60) turun ke 1080p. Semua cabang thermal
+    /// mengembalikan catatan (tidak pernah nil) supaya chip thermal di
+    /// viewfinder selalu menjelaskan kualitas yang dipakai.
+    private static func bestFormat(
+        for device: AVCaptureDevice, thermalCap: ThermalCap = .full
+    ) -> (AVCaptureDevice.Format, Double, String?) {
+        let formats = device.formats
+
+        func dims(_ f: AVCaptureDevice.Format) -> (width: Int32, height: Int32) {
+            let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+            return (d.width, d.height)
+        }
+        func maxFPS(_ f: AVCaptureDevice.Format) -> Double {
+            f.videoSupportedFrameRateRanges.map(\.maxFrameRate).max() ?? 0
+        }
+        func supports(
+            _ f: AVCaptureDevice.Format, width: Int32, height: Int32, fps: Double
+        ) -> Bool {
+            let d = dims(f)
+            return d.width == width && d.height == height && maxFPS(f) >= fps
+        }
+
+        switch thermalCap {
+        case .fps30:
+            // Panas: pertahankan 4K, turunkan fps — 4K/30 → 1080p/60 → 1080p/30.
+            if let f = formats.first(where: { supports($0, width: 3840, height: 2160, fps: 30) }) {
+                return (f, 30, "Perangkat panas — memakai 4K/30")
+            }
+            if let f = formats.first(where: { supports($0, width: 1920, height: 1080, fps: 60) }) {
+                return (f, 60, "Perangkat panas — memakai 1080p/60")
+            }
+            if let f = formats.first(where: { supports($0, width: 1920, height: 1080, fps: 30) }) {
+                return (f, 30, "Perangkat panas — memakai 1080p/30")
+            }
+        case .resolution1080p60:
+            // Sangat panas: turunkan resolusi — 1080p/60 → 1080p/30.
+            if let f = formats.first(where: { supports($0, width: 1920, height: 1080, fps: 60) }) {
+                return (f, 60, "Perangkat sangat panas — memakai 1080p/60")
+            }
+            if let f = formats.first(where: { supports($0, width: 1920, height: 1080, fps: 30) }) {
+                return (f, 30, "Perangkat sangat panas — memakai 1080p/30")
+            }
+        case .full:
+            if let f = formats.first(where: { supports($0, width: 3840, height: 2160, fps: 60) }) {
+                return (f, 60, nil)
+            }
+            if let f = formats.first(where: { supports($0, width: 1920, height: 1080, fps: 60) }) {
+                return (f, 60, "4K/60 tidak didukung perangkat ini — memakai 1080p/60")
+            }
+            if let f = formats.first(where: { supports($0, width: 3840, height: 2160, fps: 30) }) {
+                return (f, 30, "4K/60 tidak didukung — memakai 4K/30")
+            }
+        }
+        // Fallback terakhir: format resolusi tertinggi apa pun yang ada.
+        let best = formats.max(by: {
+            dims($0).width * dims($0).height < dims($1).width * dims($1).height
+        }) ?? device.activeFormat
+        let fps = min(30, maxFPS(best))
+        let d = dims(best)
+        if thermalCap == .full {
+            return (best, fps, "Format terbaik perangkat ini: \(d.width)×\(d.height) @ \(Int(fps)) fps")
+        }
+        let prefix = thermalCap.chipPrefix ?? "Perangkat panas"
+        return (best, fps, "\(prefix) — memakai \(d.width)×\(d.height) @ \(Int(fps)) fps")
+    }
+
+    /// Format Slo-Mo: 240 fps bila ada, else 120 fps (1080p diutamakan).
+    private static func bestSlowMotionFormat(
+        for device: AVCaptureDevice, thermalCap: ThermalCap = .full
+    ) -> (AVCaptureDevice.Format, Double, String?) {
+        func dims(_ f: AVCaptureDevice.Format) -> (width: Int32, height: Int32) {
+            let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+            return (d.width, d.height)
+        }
+        func maxFPS(_ f: AVCaptureDevice.Format) -> Double {
+            f.videoSupportedFrameRateRanges.map(\.maxFrameRate).max() ?? 0
+        }
+        for targetFPS in [240.0, 120.0] {
+            if let f = device.formats.first(where: {
+                dims($0).width == 1920 && dims($0).height == 1080 && maxFPS($0) >= targetFPS
+            }) {
+                return (f, targetFPS, nil)
+            }
+            if let f = device.formats.first(where: { maxFPS($0) >= targetFPS }) {
+                let d = dims(f)
+                return (f, targetFPS, "Slo-Mo \(Int(targetFPS)) fps pada \(d.width)×\(d.height)")
+            }
+        }
+        // Perangkat tanpa high-frame-rate: fallback ke format biasa.
+        let (format, fpsValue, note) = bestFormat(for: device, thermalCap: thermalCap)
+        let combined = [note, "Slo-Mo tidak didukung — memakai \(Int(fpsValue)) fps"]
+            .compactMap { $0 }.joined(separator: " · ")
+        return (format, fpsValue, combined)
+    }
+
+    // MARK: Session lifecycle (session queue — M2 menutup catatan M1)
+
+    func startSession() {
+        guard !session.isRunning, state == .ready else { return }
+        let box = sessionBox
+        sessionQueue.async {
+            box.session.startRunning()
+        }
+    }
+
+    func stopSession() {
+        guard session.isRunning else { return }
+        stabilization.stopMotion()
+        let box = sessionBox
+        sessionQueue.async {
+            box.session.stopRunning()
+        }
+    }
+
+    // MARK: Mode (M2: 8 mode penuh)
+
+    func setMode(_ newMode: CameraMode) {
+        guard !isRecording, newMode != mode else { return }
+        // Keluar dari Pro: kembalikan kontrol manual ke otomatis.
+        if mode == .pro {
+            resetProToAuto()
+        }
+        configureSession(mode: newMode, lens: currentLens)
+    }
+
+    /// Mode yang didukung perangkat (untuk carousel — Slo-Mo disembunyikan
+    /// bila perangkat tidak dukung high-frame-rate).
+    func supportedModes() -> [CameraMode] {
+        guard let profile else { return CameraMode.allCases }
+        if profile.supportsSlowMotion {
+            return CameraMode.allCases
+        }
+        return CameraMode.allCases.filter { $0 != .slowMotion }
+    }
+
+    // MARK: - Ganti kamera & Mirror
+
+    /// Ganti depan/belakang. Ditolak saat merekam (toast). Transisi blur
+    /// 250 ms ditangani CameraView di sekitar pemanggilan ini.
+    /// M3: face tracking + rack focus dipertahankan (begin/finishLensSwitch).
+    func switchCamera() {
+        guard !isRecording, state == .ready else {
+            if isRecording {
+                toastMessage = "Tidak bisa ganti kamera saat merekam."
+            }
+            return
+        }
+        let target: LensType = isFrontCamera ? .wide : .front
+        // Ganti depan/belakang SELALU ganti perangkat fisik (bukan ramp
+        // virtual device) — jadi outcome dipaksa .reconfiguredPreserved:
+        // rack focus wajib diterapkan ulang ke perangkat baru.
+        _ = beginLensSwitch(to: target)
+        let lens = profile?.lenses.first(where: { $0.type == target })
+        configureSession(mode: mode, lens: lens)
+        finishLensSwitch(to: target, outcome: .reconfiguredPreserved)
+    }
+
+    private func applyMirrorToConnection() {
+        guard let connection = movieOutput.connection(with: .video) else { return }
+        connection.automaticallyAdjustsVideoMirroring = false
+        connection.isVideoMirroring = mirrorEnabled && isFrontCamera
+    }
+
+    // MARK: - Stabilisasi (S07)
+
+    private func applyStabilizationToConnection() {
+        guard let connection = movieOutput.connection(with: .video) else { return }
+        connection.preferredVideoStabilizationMode =
+            stabilization.avStabilizationMode(for: connection)
+    }
+
+    /// Dipanggil StabilizationEngine setiap rotasi horizon berubah.
+    /// videoRotationAngle: 0–360 (dikonversi dari −180…180).
+    /// M3: rotasi yang sama juga diteruskan ke processor sebagai
+    /// recordingRotationDegrees — supaya dibakar ke frame rekaman pipeline
+    /// (koreksi digital M2 yang tertunda), bukan hanya ke preview.
+    private func applyHorizonRotation(_ degrees: Double) {
+        processor.recordingRotationDegrees = degrees
+        guard let connection = movieOutput.connection(with: .video) else { return }
+        guard stabilization.mode == .horizon45 || stabilization.mode == .horizon360 else {
+            return
+        }
+        var angle = degrees.truncatingRemainder(dividingBy: 360)
+        if angle < 0 { angle += 360 }
+        connection.videoRotationAngle = CGFloat(angle)
+    }
+
+    // MARK: - Face tracking lintas ganti lensa (M3)
+
+    /// Snapshot tracking sebelum ganti lensa + lindungi faceRects dari
+    /// reset selama rekonfigurasi. Mengembalikan outcome keputusan
+    /// (FaceTrackingContinuity) untuk dicatat/ditampilkan bila perlu.
+    private func beginLensSwitch(to lens: LensType) -> LensSwitchTrackingOutcome {
+        trackingContinuity = trackingContinuity.snapshot(
+            faceRects: processor.bokeh.faceRects,
+            rackFocusTarget: cinematicSettings.rackFocusTarget
+        )
+        processor.bokeh.noteLensSwitch()
+        let outcome = FaceTrackingContinuity.outcome(
+            hasVirtualDevice: zoomController.capability.hasVirtualDevice,
+            isRecording: isRecording
+        )
+        return outcome
+    }
+
+    /// Selesai ganti lensa: buka perlindungan faceRects, terapkan ulang
+    /// rack focus ke perangkat BARU (bila ada target tersimpan), catat
+    /// switch yang dipertahankan.
+    private func finishLensSwitch(
+        to lens: LensType, outcome: LensSwitchTrackingOutcome
+    ) {
+        processor.bokeh.lensSwitchCompleted()
+        if outcome == .reconfiguredPreserved {
+            refocusAfterLensSwitch()
+        }
+        trackingContinuity = trackingContinuity.notingPreservedSwitch(to: lens)
+    }
+
+    /// Terapkan ulang rack focus tersimpan ke perangkat aktif. Target
+    /// disimpan sebagai FocusPoint dalam koordinat PERANGKAT (dari
+    /// applyFocus) — dipakai langsung; titik view dihitung balik hanya
+    /// untuk overlay (belakang: (x,y)→(1−y,x); depan: (x,y)→(y,x)).
+    private func refocusAfterLensSwitch() {
+        guard let target = trackingContinuity.rackFocusTarget else { return }
+        let devicePoint = CGPoint(x: target.x, y: target.y)
+        let viewPoint = isFrontCamera
+            ? CGPoint(x: devicePoint.y, y: devicePoint.x)
+            : CGPoint(x: 1 - devicePoint.y, y: devicePoint.x)
+        applyFocus(devicePoint: devicePoint, viewPoint: viewPoint)
+    }
+
+    // MARK: - Zoom & lensa (S08)
+
+    func setZoomFactor(_ factor: Double) {
+        zoomController.setZoomFactor(factor, on: videoDevice)
+        zoomFactor = zoomController.factor
+        if let note = zoomController.fallbackNote {
+            toastMessage = note
+        }
+    }
+
+    /// Pindah ke lensa ultrawide (0.5x) — tap chip 0.5x di roda zoom.
+    /// M3: face tracking + rack focus dipertahankan di kedua jalur
+    /// (virtual ramp maupun ganti perangkat fisik).
+    func switchToUltrawide() {
+        let outcome = beginLensSwitch(to: .ultrawide)
+        let smooth = zoomController.switchToLens(
+            .ultrawide,
+            on: videoDevice,
+            isRecording: isRecording
+        ) { [weak self] lensType in
+            guard let self else { return }
+            let lens = self.profile?.lenses.first(where: { $0.type == lensType })
+            self.configureSession(mode: self.mode, lens: lens)
+        }
+        // Jalur virtual (ramp): tidak ada rekonfigurasi — tracking utuh
+        // tanpa jeda; jalur fisik: rekonfigurasi sudah terjadi di closure
+        // di atas, fokus diterapkan ulang di finishLensSwitch.
+        finishLensSwitch(to: .ultrawide, outcome: outcome)
+        if smooth {
+            zoomFactor = zoomController.factor
+        }
+        if let note = zoomController.fallbackNote {
+            toastMessage = note
+        }
+    }
+
+    // MARK: - Pro (S05)
+
+    /// Terapkan ProSettings (dijepit ke batas sensor). Mengembalikan field
+    /// yang dijepit untuk peringatan UI.
+    func applyProSettings(_ settings: ProSettings) {
+        guard let device = videoDevice, let limits = proLimits else { return }
+        let result = ProControls.clamp(settings, to: limits)
+        do {
+            try ProControls.apply(result.applied, to: device)
+            proSettings = result.applied
+            clampedProFields = result.clampedFields
+        } catch {
+            toastMessage = "Gagal menerapkan kontrol manual: \(error.localizedDescription)"
+        }
+    }
+
+    /// Kembalikan semua kontrol manual ke otomatis (tombol "Otomatis" di
+    /// ProPanel + saat keluar dari mode Pro).
+    func resetProToAuto() {
+        guard let device = videoDevice else { return }
+        try? ProControls.resetToAuto(device: device)
+        proSettings = ProSettings()
+        clampedProFields = []
+    }
+
+    // MARK: - Fokus (S02/S04: tap-to-focus / rack focus)
+
+    /// Tap-to-focus dari preview OLAHAN (MTKView): titik dalam koordinat
+    /// view 0–1 (origin kiri-atas, potret). Dikonversi ke device point of
+    /// interest — sensor iPhone landscape, jadi potret memakai rumus
+    /// (x, y) → (y, 1−x) untuk kamera belakang; kamera depan (preview
+    /// cermin) memakai (x, y) → (y, x). Rumus ini pendekatan standar;
+    /// verifikasi di perangkat (lihat build-log M2).
+    func focusAt(viewPoint: CGPoint) {
+        let point = CGPoint(
+            x: min(max(viewPoint.x, 0), 1),
+            y: min(max(viewPoint.y, 0), 1)
+        )
+        let devicePoint = isFrontCamera
+            ? CGPoint(x: point.y, y: point.x)
+            : CGPoint(x: point.y, y: 1 - point.x)
+        applyFocus(devicePoint: devicePoint, viewPoint: point)
+    }
+
+    /// Tap-to-focus dari preview STANDAR (AVCaptureVideoPreviewLayer):
+    /// titik perangkat sudah dikonversi layer
+    /// (captureDevicePointConverted) — pakai langsung.
+    func focusAtDevicePoint(_ devicePoint: CGPoint, viewPoint: CGPoint) {
+        applyFocus(devicePoint: devicePoint, viewPoint: viewPoint)
+    }
+
+    private func applyFocus(devicePoint: CGPoint, viewPoint: CGPoint) {
+        guard let device = videoDevice, state == .ready else { return }
+        focusPoint = viewPoint
+        isFocusing = true
+        cinematicSettings.rackFocusTarget = FocusPoint(
+            x: Double(devicePoint.x), y: Double(devicePoint.y)
+        )
+        do {
+            try device.lockForConfiguration()
+            if device.isFocusPointOfInterestSupported {
+                device.focusPointOfInterest = devicePoint
+                device.focusMode = .autoFocus
+            }
+            if device.isExposurePointOfInterestSupported {
+                device.exposurePointOfInterest = devicePoint
+                device.exposureMode = .autoExpose
+            }
+            device.unlockForConfiguration()
+        } catch {
+            toastMessage = "Gagal memfokuskan: \(error.localizedDescription)"
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            isFocusing = false
+        }
+    }
+
+    /// Fokus ke tengah frame (alternatif tap — komponen 5).
+    func focusAtCenter() {
+        focusAt(viewPoint: CGPoint(x: 0.5, y: 0.5))
+    }
+
+    // MARK: - Pemrosesan frame
+
+    /// Hitung ulang apakah preview olahan dibutuhkan. Mengembalikan true
+    /// bila flag berubah (pemanggil memutuskan rekonfigurasi sesi).
+    @discardableResult
+    private func refreshProcessingFlag() -> Bool {
+        processor.mode = mode
+        let needs = processor.needsProcessing
+        guard needs != useProcessedPreview else { return false }
+        useProcessedPreview = needs
+        return true
+    }
+
+    /// Dipanggil CameraView saat toggle histogram berubah (dari S09) —
+    /// menambah/menghapus videoDataOutput lewat rekonfigurasi ringan.
+    /// Saat merekam, perubahan ditunda (toast) — sesi tidak direkonfigurasi
+    /// di tengah rekaman.
+    func setHistogramEnabled(_ enabled: Bool) {
+        processor.histogramEnabled = enabled
+        guard refreshProcessingFlag() else { return }
+        if isRecording {
+            toastMessage = "Histogram aktif setelah rekaman selesai."
+            return
+        }
+        if state == .ready {
+            configureSession(mode: mode, lens: currentLens)
+        }
+    }
+
+    // MARK: Photo
+
+    func capturePhoto() {
+        guard state == .ready, !mode.isVideoMode, !captureInProgress else { return }
+        captureInProgress = true
+        let settings = AVCapturePhotoSettings()
+        settings.isHighResolutionPhotoEnabled = photoOutput.isHighResolutionCaptureEnabled
+        photoOutput.capturePhoto(with: settings, delegate: self)
+    }
+
+    // MARK: Video
+
+    /// True bila rekaman mode ini butuh efek dibakar ke video (bokeh /
+    /// filter / MGC). Histogram saja TIDAK memicu pipeline (overlay UI,
+    /// bukan efek yang dibakar).
+    private var needsBakedEffects: Bool {
+        mode == .cinematic || mode == .filter || activeFilter != .natural
+    }
+
+    func startRecording() {
+        guard state == .ready, mode.isVideoMode, !movieOutput.isRecording,
+              !pipelineRecording else { return }
+        recordingMode = mode
+        // Time-Lapse: selalu MovieFileOutput (2 fps, tanpa audio — M2).
+        if needsBakedEffects, mode != .timeLapse {
+            if startPipelineRecording() { return }
+            // Pipeline gagal start → jatuh ke MovieFileOutput + toast
+            // (file tetap jadi, efek tidak dibakar — jujur di UI).
+            toastMessage = recordingPipeline.stats.fallbackReason
+                ?? "Pipeline efek gagal start — rekaman standar."
+        }
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+            .appendingPathExtension("mov")
+        movieOutput.startRecording(to: url, recordingDelegate: self)
+    }
+
+    /// Coba mulai rekaman via pipeline AVAssetWriter (M3). True bila jalan.
+    /// Frame olahan (bokeh + filter + MGC + denoise + rotasi stabilisasi)
+    /// ditulis ke file; audio dari mikrofon (kecuali Slo-Mo).
+    private func startPipelineRecording() -> Bool {
+        // Ukuran video POTRET = dimensi sensor dibalik (sensor landscape).
+        let videoSize = CGSize(
+            width: videoDimensions.height, height: videoDimensions.width
+        )
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+            .appendingPathExtension("mov")
+        let isSlowMotion = recordingMode == .slowMotion
+        // Slo-Mo pipeline: tanpa audio (timestamp sintetis 8×; audio
+        // real-time tidak bisa diregang tanpa pitch-shift).
+        let includeAudio = !isSlowMotion
+        recordingPipeline.onDegradeToNoDenoise = { [weak self] in
+            self?.processor.recordingDenoiseEnabled = false
+            self?.lastPipelineNote = "Denoise dilewati sementara (frame drop)."
+        }
+        recordingPipeline.onWriterFailed = { [weak self] reason in
+            self?.toastMessage = "Pipeline video gagal: \(reason)"
+        }
+        guard recordingPipeline.start(
+            url: url, videoSize: videoSize, fps: Double(fps),
+            retimeForSlowMotion: isSlowMotion, includeAudio: includeAudio
+        ) else {
+            return false
+        }
+        // Audio mikrofon → pipeline (bila ada output + audio diikutkan).
+        if includeAudio, let audioOutput = audioDataOutput {
+            audioOutput.setSampleBufferDelegate(
+                recordingPipeline, queue: recordingPipeline.audioQueue
+            )
+        }
+        // Frame olahan → pipeline.
+        processor.recordingDenoiseEnabled = true
+        processor.recordingFrameHandler = { [weak self] image, pts in
+            self?.recordingPipeline.appendProcessedFrame(image, at: pts)
+        }
+        // Rotasi stabilisasi saat ini langsung berlaku untuk frame rekaman.
+        processor.recordingRotationDegrees = stabilization.horizonRotationDegrees
+        pipelineRecording = true
+        lastRecordingUsedPipeline = true
+        lastPipelineStats = nil
+        lastPipelineNote = isSlowMotion
+            ? "Slo-Mo pipeline: video tanpa audio (timestamp 8×)."
+            : nil
+        // Delegate MovieFileOutput tidak terpanggil di jalur ini — tandai
+        // mulai merekam langsung.
+        handleRecordingStarted()
+        return true
+    }
+
+    func stopRecording() {
+        if pipelineRecording {
+            stopPipelineRecording()
+            return
+        }
+        guard movieOutput.isRecording else { return }
+        movieOutput.stopRecording()
+    }
+
+    /// Hentikan rekaman pipeline: selesaikan writer, simpan ke Photos.
+    private func stopPipelineRecording() {
+        guard pipelineRecording else { return }
+        pipelineRecording = false
+        processor.recordingFrameHandler = nil
+        audioDataOutput?.setSampleBufferDelegate(nil, queue: recordingPipeline.audioQueue)
+        let mode = recordingMode
+        let duration = recordingStartedAt.map { Date().timeIntervalSince($0) }
+        recordingStartedAt = nil
+        isRecording = false
+        recordingPipeline.finish { [weak self] url in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.lastPipelineStats = self.recordingPipeline.stats
+                // Rekaman selesai: terapkan rekonfigurasi thermal yang
+                // tertunda saat merekam (M4), bila ada — sebelum guard url,
+                // supaya tetap diterapkan walau file gagal disimpan.
+                self.applyPendingThermalReconfigureIfNeeded()
+                guard let url else {
+                    self.toastMessage = "Rekaman pipeline gagal disimpan."
+                    return
+                }
+                self.saveVideoFile(
+                    url: url, mode: mode, duration: duration, pipelineUsed: true
+                )
+            }
+        }
+    }
+
+    /// Simpan file video hasil rekaman (kedua jalur: pipeline M3 dan
+    /// MovieFileOutput M1/M2) ke Photos + metadata + ReviewSheet.
+    private func saveVideoFile(
+        url: URL, mode: CameraMode, duration: TimeInterval?, pipelineUsed: Bool
+    ) {
+        let pipelineNote: String? = pipelineUsed ? lastPipelineNote : nil
+        Task {
+            do {
+                let localID = try await PhotoLibraryService.saveVideo(fileURL: url)
+                let thumb = PhotoLibraryService.makeThumbnail(fromVideoAt: url)
+                let record = store.saveCapture(
+                    mode: mode, lens: currentLens,
+                    stabilizationMode: stabilization.mode,
+                    apertureF: mode == .cinematic ? cinematicSettings.apertureF : nil,
+                    engine: profile?.recommendedEngine,
+                    durationS: duration,
+                    resolution: resolutionLabel, fps: fps,
+                    videoAssetLocalID: localID, thumbnailData: thumb
+                )
+                pendingVideoURL = url
+                reviewItem = ReviewItem(
+                    session: record, image: nil, videoURL: url,
+                    pipelineUsed: pipelineUsed, pipelineNote: pipelineNote
+                )
+            } catch {
+                toastMessage = "Video direkam, tapi gagal disimpan ke Foto: \(error.localizedDescription)"
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+    }
+
+    // MARK: Review cleanup
+
+    /// Dipanggil saat ReviewSheet ditutup: hapus file temp video.
+    func discardReviewTempFile() {
+        if let url = pendingVideoURL {
+            try? FileManager.default.removeItem(at: url)
+            pendingVideoURL = nil
+        }
+        reviewItem = nil
+    }
+}
+
+// MARK: - AVCapturePhotoCaptureDelegate
+//
+// CATATAN: AVFoundation memanggil delegate ini dari antrean yang tidak
+// dijamin main thread, sementara CaptureEngine @MainActor — jadi metode
+// delegate ditandai nonisolated dan melompat ke MainActor lewat Task.
+
+extension CaptureEngine: AVCapturePhotoCaptureDelegate {
+    nonisolated func photoOutput(
+        _ output: AVCapturePhotoOutput,
+        didFinishProcessingPhoto photo: AVCapturePhoto,
+        error: Error?
+    ) {
+        // Ekstrak nilai Sendable (Data/String) SEBELUM hop ke MainActor —
+        // AVCapturePhoto/Error bukan Sendable (Swift 6 strict).
+        let data = photo.fileDataRepresentation()
+        let errorMessage = error?.localizedDescription
+        Task { @MainActor [weak self] in
+            self?.handleFinishedPhoto(data: data, errorMessage: errorMessage)
+        }
+    }
+
+    private func handleFinishedPhoto(data: Data?, errorMessage: String?) {
+        captureInProgress = false
+        if let errorMessage {
+            toastMessage = "Gagal mengambil foto: \(errorMessage)"
+            return
+        }
+        guard let data,
+              var image = UIImage(data: data) else {
+            toastMessage = "Gagal membaca data foto."
+            return
+        }
+        let captureMode = mode
+        let filter = activeFilter
+        let aperture = cinematicSettings.apertureF
+        let denoiseSettings = cinematicSettings.denoise
+        let needsBokeh = captureMode == .portrait || captureMode == .cinematic
+        let bokehEngine = processor.bokeh
+        Task {
+            // Bokeh untuk Portrait/Cinematic + filter dibakar ke foto.
+            // Vision di still bisa 100–300 ms — jalan di Task ini (sekali
+            // per foto, captureInProgress aktif); bokeh real-time preview
+            // tetap di antrean pemrosesan (bukan main thread).
+            if needsBokeh, let cgImage = image.cgImage {
+                let ciImage = CIImage(cgImage: cgImage)
+                let bokehed = bokehEngine.applyToStill(image: ciImage, apertureF: aperture)
+                let context = CIContext(options: [.useSoftwareRenderer: false])
+                if let output = context.createCGImage(bokehed, from: bokehed.extent) {
+                    image = UIImage(
+                        cgImage: output,
+                        scale: image.scale,
+                        orientation: image.imageOrientation
+                    )
+                }
+            }
+            if filter != .natural {
+                image = FilterPipeline.apply(filter, to: image, lite: isLiteTier)
+            }
+            // Denoise eksplisit M3 (foto juga — nilai konservatif yang sama
+            // seperti pipeline video; lihat DenoiseSettings).
+            if denoiseSettings.enabled, let cgImage = image.cgImage {
+                let ciImage = CIImage(cgImage: cgImage)
+                let denoised = FilterPipeline.applyDenoise(
+                    to: ciImage, settings: denoiseSettings
+                )
+                let context = CIContext(options: [.useSoftwareRenderer: false])
+                if let output = context.createCGImage(denoised, from: denoised.extent) {
+                    image = UIImage(
+                        cgImage: output,
+                        scale: image.scale,
+                        orientation: image.imageOrientation
+                    )
+                }
+            }
+            do {
+                let localID = try await PhotoLibraryService.savePhoto(image: image)
+                let thumb = PhotoLibraryService.makeThumbnail(from: image)
+                let record = store.saveCapture(
+                    mode: captureMode, lens: currentLens,
+                    stabilizationMode: stabilization.mode,
+                    apertureF: needsBokeh ? aperture : nil,
+                    engine: profile?.recommendedEngine,
+                    resolution: resolutionLabel, fps: fps,
+                    photoAssetLocalID: localID, thumbnailData: thumb
+                )
+                reviewItem = ReviewItem(session: record, image: image, videoURL: nil)
+            } catch {
+                toastMessage = "Foto diambil, tapi gagal disimpan ke Foto: \(error.localizedDescription)"
+            }
+        }
+    }
+}
+
+// MARK: - AVCaptureFileOutputRecordingDelegate
+//
+// Sama seperti delegate foto: nonisolated + hop ke MainActor.
+
+extension CaptureEngine: AVCaptureFileOutputRecordingDelegate {
+    nonisolated func fileOutput(
+        _ output: AVCaptureFileOutput,
+        didStartRecordingTo fileURL: URL,
+        from connections: [AVCaptureConnection]
+    ) {
+        Task { @MainActor [weak self] in
+            self?.handleRecordingStarted()
+        }
+    }
+
+    private func handleRecordingStarted() {
+        isRecording = true
+        recordingStartedAt = Date()
+    }
+
+    nonisolated func fileOutput(
+        _ output: AVCaptureFileOutput,
+        didFinishRecordingTo outputFileURL: URL,
+        from connections: [AVCaptureConnection],
+        error: Error?
+    ) {
+        // URL Sendable; error diubah ke String sebelum hop (Swift 6 strict).
+        let errorMessage = error?.localizedDescription
+        Task { @MainActor [weak self] in
+            self?.handleRecordingFinished(fileURL: outputFileURL, errorMessage: errorMessage)
+        }
+    }
+
+    private func handleRecordingFinished(fileURL: URL, errorMessage: String?) {
+        isRecording = false
+        let duration = recordingStartedAt.map { Date().timeIntervalSince($0) }
+        recordingStartedAt = nil
+        // Rekaman selesai (berhasil/gagal): terapkan rekonfigurasi thermal
+        // yang tertunda saat merekam (M4), bila ada.
+        applyPendingThermalReconfigureIfNeeded()
+        if let errorMessage {
+            toastMessage = "Rekaman gagal: \(errorMessage)"
+            try? FileManager.default.removeItem(at: fileURL)
+            return
+        }
+        // Jalur MovieFileOutput (M1/M2): efek TIDAK dibakar — file mentah
+        // sensor. Jalur pipeline (M3) tidak lewat sini (stopPipelineRecording).
+        lastRecordingUsedPipeline = false
+        lastPipelineStats = nil
+        lastPipelineNote = nil
+        saveVideoFile(url: fileURL, mode: recordingMode, duration: duration, pipelineUsed: false)
+    }
+}
