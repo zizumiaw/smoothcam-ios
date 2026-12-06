@@ -61,6 +61,15 @@ struct VideoPipelineStats: Equatable {
     var fallbackReason: String?
 }
 
+/// Pembungkus Sendable untuk nilai callback — membawa closure non-Sendable
+/// dari antrean pipeline ke MainActor tanpa melanggar aturan pengiriman
+/// Swift 6. Polanya sama seperti SessionBox / WeakBokeh: @unchecked karena
+/// isi kotak hanya dipakai di MainActor (di dalam DispatchQueue.main.async).
+private final class SendableBox<T>: @unchecked Sendable {
+    let value: T
+    init(_ value: T) { self.value = value }
+}
+
 /// Pipeline rekam video berbasis AVAssetWriter. BUKAN @MainActor —
 // append dipanggil dari antrean pemrosesan; semua interaksi writer
 // diserialkan di antrean pipeline sendiri.
@@ -327,11 +336,12 @@ final class VideoRecordingPipeline: NSObject {
         case .full:
             stats.degradationLevel = .noDenoise
             // Jangan tangkap self: self terisolasi ke antrean pipeline,
-            // mengirimnya ke main actor = data race (Swift 6). Tangkap
-            // callback-nya saja — polanya sama seperti finish() yang
-            // menangkap `completion` di DispatchQueue.main.async.
+            // mengirimnya ke main actor = data race (Swift 6). Callback-nya
+            // pun task-isolated — bungkus di kotak Sendable (pola SessionBox)
+            // supaya boleh dikirim ke DispatchQueue.main.
             if let callback = onDegradeToNoDenoise {
-                DispatchQueue.main.async { callback() }
+                let box = SendableBox(callback)
+                DispatchQueue.main.async { box.value() }
             }
         case .noDenoise:
             stats.degradationLevel = .halfFrameRate
@@ -350,7 +360,8 @@ final class VideoRecordingPipeline: NSObject {
         stats.fallbackReason = "Pipeline gagal di tengah rekaman: \(reason)"
         isActive = false
         if let callback = onWriterFailed {
-            DispatchQueue.main.async { callback(reason) }
+            let box = SendableBox(callback)
+            DispatchQueue.main.async { box.value(reason) }
         }
     }
 
