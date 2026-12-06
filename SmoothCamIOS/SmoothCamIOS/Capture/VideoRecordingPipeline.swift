@@ -372,8 +372,8 @@ final class VideoRecordingPipeline: NSObject {
         )
         let scaled = image.transformed(by: CGAffineTransform(
             translationX: -extent.midX, y: -extent.midY
-        ).concatenated(CGAffineTransform(scaleX: scale, y: scale))
-        .concatenated(CGAffineTransform(
+        ).concatenating(CGAffineTransform(scaleX: scale, y: scale))
+        .concatenating(CGAffineTransform(
             translationX: videoSize.width / 2, y: videoSize.height / 2
         )))
         return scaled.cropped(to: CGRect(origin: .zero, size: videoSize))

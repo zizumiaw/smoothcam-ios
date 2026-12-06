@@ -219,9 +219,9 @@ final class VideoFrameProcessor: NSObject, ObservableObject, AVCaptureVideoDataO
         let radians = CGFloat(degrees) * .pi / 180
         let cornerScale = 1 + 0.15 * min(abs(degrees) / 45, 1)
         let transform = CGAffineTransform(translationX: -extent.midX, y: -extent.midY)
-            .concatenated(CGAffineTransform(rotationAngle: radians))
-            .concatenated(CGAffineTransform(scaleX: cornerScale, y: cornerScale))
-            .concatenated(CGAffineTransform(translationX: extent.midX, y: extent.midY))
+            .concatenating(CGAffineTransform(rotationAngle: radians))
+            .concatenating(CGAffineTransform(scaleX: cornerScale, y: cornerScale))
+            .concatenating(CGAffineTransform(translationX: extent.midX, y: extent.midY))
         return image.transformed(by: transform)
     }
 
