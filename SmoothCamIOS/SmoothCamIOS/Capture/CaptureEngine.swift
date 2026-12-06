@@ -165,7 +165,7 @@ final class CaptureEngine: NSObject, ObservableObject {
     /// tidak ada dua chip dengan isi yang sama.
     @Published private(set) var thermalNote: String?
 
-    let session = AVCaptureSession()
+    let session: AVCaptureSession
     let stabilization = StabilizationEngine()
     let zoomController = ZoomController()
     let processor = VideoFrameProcessor()
@@ -200,7 +200,7 @@ final class CaptureEngine: NSObject, ObservableObject {
     private let sessionQueue = DispatchQueue(
         label: "com.xel.liquidcam.session", qos: .userInitiated
     )
-    private var sessionBox: SessionBox
+    private let sessionBox: SessionBox
     private var cinematicSettings = CinematicSettings()
     private var proSettings = ProSettings()
     private var isLiteTier: Bool = false
@@ -209,12 +209,17 @@ final class CaptureEngine: NSObject, ObservableObject {
     private var pendingThermalReconfigure = false
 
     init(store: CaptureStore, profile: DeviceProfile?) {
+        // Sesi dibuat dulu sebagai lokal, supaya sessionBox (yang membungkus
+        // sesi yang SAMA) bisa diinisialisasi sebelum super.init() — Swift
+        // tidak mengizinkan properti di-assign setelah super.init(), baik
+        // let maupun var.
+        let session = AVCaptureSession()
+        self.session = session
+        self.sessionBox = SessionBox(session)
         self.store = store
         self.profile = profile
         self.isLiteTier = profile?.recommendedEngine == .lite
         super.init()
-        // sessionBox memakai self.session — baru boleh setelah super.init().
-        self.sessionBox = SessionBox(session)
         stabilization.rotationHandler = { [weak self] degrees in
             self?.applyHorizonRotation(degrees)
         }
