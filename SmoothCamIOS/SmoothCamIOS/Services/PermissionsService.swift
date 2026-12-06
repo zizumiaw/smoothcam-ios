@@ -76,6 +76,8 @@ final class PermissionsService {
 
     func openSettings() {
         guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
-        UIApplication.shared.open(url)
+        Task { @MainActor in
+            UIApplication.shared.open(url)
+        }
     }
 }
