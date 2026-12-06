@@ -15,6 +15,7 @@
 // alami di 30 fps, tanpa audio (keputusan M2).
 
 import AVFoundation
+import AVKit
 import SwiftUI
 import UIKit
 

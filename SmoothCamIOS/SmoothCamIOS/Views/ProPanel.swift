@@ -44,8 +44,7 @@ struct ProPanel: View {
                             onApply?(settings)
                         }
                     ),
-                    range: logShutter(ProLimits.uiMinShutterSeconds)
-                        ...logShutter(ProLimits.uiMaxShutterSeconds),
+                    range: logShutter(ProLimits.uiMinShutterSeconds)...logShutter(ProLimits.uiMaxShutterSeconds),
                     step: 0.01,
                     format: { ProControls.shutterLabel(seconds: expShutter($0)) },
                     onAuto: { settings.exposureDurationSeconds = nil; onApply?(settings) }
