@@ -1,0 +1,52 @@
+name: Build IPA
+
+# Builds an UNSIGNED .ipa on a macOS runner.
+# Unsigned means: install it by sideloading (AltStore / SideStore / Sideloadly
+# re-sign it with your free Apple ID), or re-sign it with your own certificate.
+# For a signed App Store build, open the project in Xcode on a Mac instead.
+# Adapted from the proven Sonara workflow (build #4/#5).
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "SmoothCamIOS/**"
+      - ".github/workflows/build-ipa.yml"
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Build app (no code signing)
+        run: |
+          xcodebuild build \
+            -project SmoothCamIOS/SmoothCamIOS.xcodeproj \
+            -scheme SmoothCamIOS \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Package unsigned IPA
+        run: |
+          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
+          echo "Packaging $APP_PATH"
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r SmoothCamIOS-unsigned.ipa Payload
+          ls -lh SmoothCamIOS-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SmoothCamIOS-unsigned-ipa
+          path: SmoothCamIOS-unsigned.ipa
+          retention-days: 30
