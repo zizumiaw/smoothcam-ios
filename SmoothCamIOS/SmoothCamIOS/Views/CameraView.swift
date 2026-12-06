@@ -13,6 +13,14 @@ import AVFoundation
 import SwiftData
 import SwiftUI
 
+/// Referensi lemah Sendable ke PermissionsService — untuk memanggil
+/// requestAll() dari Task tanpa mengirim `permissions` (bukan Sendable dan
+/// bukan MainActor) melintasi domain isolasi. Pola yang sama seperti
+/// WeakBokeh / WeakProcessor yang sudah lolos kompilasi.
+private struct WeakPermissions: @unchecked Sendable {
+    weak var service: PermissionsService?
+}
+
 struct CameraView: View {
     let profile: DeviceProfile
     let permissions: PermissionsService
@@ -75,7 +83,8 @@ struct CameraView: View {
                 permissions: permissions,
                 onRequest: {
                     showPermissionSheet = false
-                    Task { @MainActor in await permissions.requestAll() }
+                    let box = WeakPermissions(service: permissions)
+                    Task { await box.service?.requestAll() }
                 },
                 onCancel: { showPermissionSheet = false }
             )
