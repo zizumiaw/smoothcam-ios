@@ -44,7 +44,6 @@
 		A3A9F056384AF0EE93372EF3 /* DenoiseSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3AEA14CAE3B6CCD7DCD4EC3D /* DenoiseSettings.swift */; };
 		751F43B2A59A415D9AAC1BD7 /* FaceTrackingContinuity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4CF494BA89740516C41B2389 /* FaceTrackingContinuity.swift */; };
 		9AA7719995F6024B82EB4FA3 /* VideoRecordingPipeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = EE24E250662DC162E2773096 /* VideoRecordingPipeline.swift */; };
-				5A4FFBB3F956A982CA9B7D60 /* AccentPreset.swift in Sources */,
 		16CCA1A47CAC96E6F297397A /* SlowMotionReviewPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D1546157976CECB8E33FFC0 /* SlowMotionReviewPlayer.swift */; };
 		5A4FFBB3F956A982CA9B7D60 /* AccentPreset.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3C5B3C7A1DCEB372246384D1 /* AccentPreset.swift */; };
 /* End PBXBuildFile section */
@@ -282,6 +281,7 @@
 				751F43B2A59A415D9AAC1BD7 /* FaceTrackingContinuity.swift in Sources */,
 				9AA7719995F6024B82EB4FA3 /* VideoRecordingPipeline.swift in Sources */,
 				16CCA1A47CAC96E6F297397A /* SlowMotionReviewPlayer.swift in Sources */,
+				5A4FFBB3F956A982CA9B7D60 /* AccentPreset.swift in Sources */,
 				5AB5D84836219C5349A152AD /* Tokens.swift in Sources */,
 				8C2BC3451C1C0288B5CEC29E /* Schema.swift in Sources */,
 				A110AECFF24E487911B56027 /* DiagnosticsService.swift in Sources */,
