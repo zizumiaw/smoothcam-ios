@@ -326,8 +326,12 @@ final class VideoRecordingPipeline: NSObject {
         switch stats.degradationLevel {
         case .full:
             stats.degradationLevel = .noDenoise
-            Task { @MainActor [weak self] in
-                self?.onDegradeToNoDenoise?()
+            // Jangan tangkap self: self terisolasi ke antrean pipeline,
+            // mengirimnya ke main actor = data race (Swift 6). Tangkap
+            // callback-nya saja — polanya sama seperti finish() yang
+            // menangkap `completion` di DispatchQueue.main.async.
+            if let callback = onDegradeToNoDenoise {
+                DispatchQueue.main.async { callback() }
             }
         case .noDenoise:
             stats.degradationLevel = .halfFrameRate
@@ -345,8 +349,8 @@ final class VideoRecordingPipeline: NSObject {
         let reason = writer.error?.localizedDescription ?? "writer gagal tanpa pesan"
         stats.fallbackReason = "Pipeline gagal di tengah rekaman: \(reason)"
         isActive = false
-        Task { @MainActor [weak self] in
-            self?.onWriterFailed?(reason)
+        if let callback = onWriterFailed {
+            DispatchQueue.main.async { callback(reason) }
         }
     }
 
