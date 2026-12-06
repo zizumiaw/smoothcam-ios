@@ -26,6 +26,15 @@ import Vision
 
 /// Mesin bokeh sinematik. Satu instance dipakai CaptureEngine untuk
 /// preview (via VideoFrameProcessor) dan untuk foto (applyToStill).
+/// Referensi lemah Sendable ke BokehEngine — untuk memublikasikan nilai
+/// @Published ke MainActor tanpa menangkap `self` yang task-isolated
+/// (Swift 6 menolak `Task { @MainActor [weak self] }` dari konteks task,
+/// karena self dikirim melintasi domain isolasi). @unchecked karena semua
+/// akses properti @Published terjadi di dalam Task @MainActor.
+private struct WeakBokeh: @unchecked Sendable {
+    weak var engine: BokehEngine?
+}
+
 final class BokehEngine: NSObject, ObservableObject {
     // MARK: - Pengukuran (dipublikasi ke UI — jujur, bukan klaim)
 
@@ -189,12 +198,13 @@ final class BokehEngine: NSObject, ObservableObject {
     /// aktif saat ganti lensa".
     func resetMeasurement() {
         resetRequested = true
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            if !self.preserveFacesAcrossLensSwitch {
-                self.faceRects = []
+        let box = WeakBokeh(engine: self)
+        Task { @MainActor in
+            guard let engine = box.engine else { return }
+            if !engine.preserveFacesAcrossLensSwitch {
+                engine.faceRects = []
             }
-            self.lastError = nil
+            engine.lastError = nil
         }
     }
 
@@ -206,9 +216,10 @@ final class BokehEngine: NSObject, ObservableObject {
     /// tidak ada reset yang menghapus kotak wajah di tengah jalan.
     func noteLensSwitch() {
         preserveFacesAcrossLensSwitch = true
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.preservedLensSwitches += 1
+        let box = WeakBokeh(engine: self)
+        Task { @MainActor in
+            guard let engine = box.engine else { return }
+            engine.preservedLensSwitches += 1
         }
     }
 
@@ -243,8 +254,9 @@ final class BokehEngine: NSObject, ObservableObject {
                 height: box.height
             )
         }
-        Task { @MainActor [weak self] in
-            self?.faceRects = rects
+        let box = WeakBokeh(engine: self)
+        Task { @MainActor in
+            box.engine?.faceRects = rects
         }
     }
 
@@ -310,22 +322,25 @@ final class BokehEngine: NSObject, ObservableObject {
     // MARK: - Publikasi ke MainActor
 
     private func publish(width: Int, degraded: Bool, fps: Double) {
-        Task { @MainActor [weak self] in
-            self?.segmentationWidth = width
-            self?.isDegraded = degraded
-            self?.measuredFPS = fps
+        let box = WeakBokeh(engine: self)
+        Task { @MainActor in
+            box.engine?.segmentationWidth = width
+            box.engine?.isDegraded = degraded
+            box.engine?.measuredFPS = fps
         }
     }
 
     private func publishFPS(_ fps: Double) {
-        Task { @MainActor [weak self] in
-            self?.measuredFPS = fps
+        let box = WeakBokeh(engine: self)
+        Task { @MainActor in
+            box.engine?.measuredFPS = fps
         }
     }
 
     private func publishError(_ message: String?) {
-        Task { @MainActor [weak self] in
-            self?.lastError = message
+        let box = WeakBokeh(engine: self)
+        Task { @MainActor in
+            box.engine?.lastError = message
         }
     }
 

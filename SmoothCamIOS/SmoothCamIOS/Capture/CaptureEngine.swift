@@ -200,7 +200,7 @@ final class CaptureEngine: NSObject, ObservableObject {
     private let sessionQueue = DispatchQueue(
         label: "com.xel.liquidcam.session", qos: .userInitiated
     )
-    private let sessionBox: SessionBox
+    private var sessionBox: SessionBox
     private var cinematicSettings = CinematicSettings()
     private var proSettings = ProSettings()
     private var isLiteTier: Bool = false

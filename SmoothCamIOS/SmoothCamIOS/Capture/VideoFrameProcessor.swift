@@ -22,6 +22,14 @@ import Foundation
 
 /// Pemroses frame video. BUKAN @MainActor — delegate dipanggil di antrean
 /// pemrosesan; nilai @Published hanya ditulis lewat Task MainActor.
+/// Referensi lemah Sendable ke VideoFrameProcessor — untuk memublikasikan
+/// nilai @Published ke MainActor tanpa menangkap `self` yang task-isolated
+/// (Swift 6 menolak `Task { @MainActor [weak self] }` dari konteks task).
+/// @unchecked karena semua akses properti @Published terjadi di MainActor.
+private struct WeakProcessor: @unchecked Sendable {
+    weak var processor: VideoFrameProcessor?
+}
+
 final class VideoFrameProcessor: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     // MARK: - Pengaturan aktif (diatur CaptureEngine saat mode berubah)
 
@@ -128,8 +136,9 @@ final class VideoFrameProcessor: NSObject, ObservableObject, AVCaptureVideoDataO
         if histogramEnabled, now.timeIntervalSince(lastHistogramAt) > 0.1 {
             lastHistogramAt = now
             if let result = HistogramEngine.compute(from: pixelBuffer) {
-                Task { @MainActor [weak self] in
-                    self?.histogram = result
+                let box = WeakProcessor(processor: self)
+                Task { @MainActor in
+                    box.processor?.histogram = result
                 }
             }
         }
@@ -186,8 +195,9 @@ final class VideoFrameProcessor: NSObject, ObservableObject, AVCaptureVideoDataO
         latestImage = image
         if !didPublishFirstFrame {
             didPublishFirstFrame = true
-            Task { @MainActor [weak self] in
-                self?.hasProcessedFrame = true
+            let box = WeakProcessor(processor: self)
+            Task { @MainActor in
+                box.processor?.hasProcessedFrame = true
             }
         }
         onNewFrame?()
