@@ -58,7 +58,7 @@ enum StabilizationMode: String, Codable {
 /// Codable gagal dikompilasi. Kode yang memakai rack focus (M2) mengonversi
 /// FocusPoint <-> CGPoint di batas UI. Satu-satunya perubahan dari
 /// replica/schema.swift, alasannya error kompilasi — lihat build-log M1.
-struct FocusPoint: Codable {
+struct FocusPoint: Codable, Equatable {
     var x: Double
     var y: Double
 }
