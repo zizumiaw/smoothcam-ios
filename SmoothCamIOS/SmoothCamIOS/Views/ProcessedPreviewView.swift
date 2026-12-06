@@ -75,7 +75,7 @@ struct ProcessedPreviewView: UIViewRepresentable {
             self.onTap = onTap
         }
 
-        @objc func handleTap(_ gesture: UITapGestureRecognizer) {
+        @MainActor @objc func handleTap(_ gesture: UITapGestureRecognizer) {
             guard let view else { return }
             let point = gesture.location(in: view)
             let normalized = CGPoint(

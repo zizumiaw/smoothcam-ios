@@ -815,7 +815,7 @@ struct CameraPreviewView: UIViewRepresentable {
             self.onTap = onTap
         }
 
-        @objc func handleTap(_ gesture: UITapGestureRecognizer) {
+        @MainActor @objc func handleTap(_ gesture: UITapGestureRecognizer) {
             guard let view = gesture.view as? PreviewView else { return }
             let location = gesture.location(in: view)
             let bounds = view.bounds
