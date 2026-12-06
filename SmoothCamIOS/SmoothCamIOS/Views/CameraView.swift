@@ -75,7 +75,7 @@ struct CameraView: View {
                 permissions: permissions,
                 onRequest: {
                     showPermissionSheet = false
-                    Task { await permissions.requestAll() }
+                    Task { @MainActor in await permissions.requestAll() }
                 },
                 onCancel: { showPermissionSheet = false }
             )
