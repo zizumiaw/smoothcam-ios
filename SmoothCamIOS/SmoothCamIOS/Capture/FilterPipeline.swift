@@ -130,7 +130,7 @@ enum FilterPipeline {
     /// Kernel Metal (Core Image) — tiap strip horizontal (sepertiga tinggi
     /// gambar) digeser horizontal dengan fase berbeda mengikuti waktu,
     /// meniru distorsi rolling-shutter. `time` dalam detik.
-    private static let mgcKernel: CIColorKernel? = {
+    nonisolated(unsafe) private static let mgcKernel: CIColorKernel? = {
         let source = """
         kernel vec4 mgc3Strip(__sample image, float time, float extentHeight) {
             vec2 coord = samplerCoord(image);

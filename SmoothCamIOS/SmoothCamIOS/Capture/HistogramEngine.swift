@@ -34,7 +34,7 @@ struct HistogramResult {
 enum HistogramEngine {
     static let binCount = 64
 
-    private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    nonisolated(unsafe) private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
     /// Hitung histogram luminansi dari pixel buffer.
     /// Mengembalikan nil bila frame tidak bisa dibaca (bukan error fatal).
