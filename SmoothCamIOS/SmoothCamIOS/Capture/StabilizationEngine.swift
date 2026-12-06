@@ -87,6 +87,19 @@ final class StabilizationEngine: ObservableObject {
         startCalibration()
     }
 
+    /// Cek apakah mode stabilisasi tertentu didukung format aktif perangkat.
+    /// API yang benar: AVCaptureDevice.Format.isVideoStabilizationModeSupported(_:)
+    /// (AVCaptureConnection tidak punya query per-mode).
+    private func isVideoStabilizationModeSupported(
+        _ mode: AVCaptureVideoStabilizationMode,
+        for connection: AVCaptureConnection
+    ) -> Bool {
+        if let deviceInput = connection.inputPorts.first?.input as? AVCaptureDeviceInput {
+            return deviceInput.device.activeFormat.isVideoStabilizationModeSupported(mode)
+        }
+        return connection.isVideoStabilizationSupported
+    }
+
     /// Terapkan mode ke koneksi rekaman: Hardware → cinematic/standard
     /// AVFoundation; Soft EIS → standard + gyro (preview dikoreksi lewat
     /// transform); Horizon → standard + videoRotationAngle per frame.
@@ -96,14 +109,14 @@ final class StabilizationEngine: ObservableObject {
     ) -> AVCaptureVideoStabilizationMode {
         switch mode {
         case .hardware:
-            if connection.isVideoStabilizationModeSupported(.cinematic) {
+            if isVideoStabilizationModeSupported(.cinematic, for: connection) {
                 return .cinematic
             }
             return .standard
         case .softEIS, .horizon45, .horizon360:
             // Soft EIS / Horizon memakai gyro sendiri; AVFoundation tetap
             // memberi stabilisasi standar di bawahnya.
-            if connection.isVideoStabilizationModeSupported(.standard) {
+            if isVideoStabilizationModeSupported(.standard, for: connection) {
                 return .standard
             }
             return .off

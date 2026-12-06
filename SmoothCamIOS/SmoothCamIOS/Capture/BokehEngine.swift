@@ -139,11 +139,11 @@ final class BokehEngine: NSObject, ObservableObject {
         }
 
         // 3. Komposit: latar blur + subjek tajam via mask orang.
-        let mask = CIImage(cvPixelBuffer: observation.pixelBuffer)
-            .transformed(by: CGAffineTransform(
-                scaleX: source.extent.width / mask.extent.width,
-                y: source.extent.height / mask.extent.height
-            ))
+        let rawMask = CIImage(cvPixelBuffer: observation.pixelBuffer)
+        let mask = rawMask.transformed(by: CGAffineTransform(
+            scaleX: source.extent.width / rawMask.extent.width,
+            y: source.extent.height / rawMask.extent.height
+        ))
         let radius = Self.blurRadius(forAperture: apertureF)
         let blurred = source.clampedToExtent().applyingGaussianBlur(sigma: Double(radius))
         let blended = Self.blendForeground(source, background: blurred, mask: mask)
@@ -172,11 +172,11 @@ final class BokehEngine: NSObject, ObservableObject {
         guard let observation = request.results?.first as? VNPixelBufferObservation else {
             return image
         }
-        let mask = CIImage(cvPixelBuffer: observation.pixelBuffer)
-            .transformed(by: CGAffineTransform(
-                scaleX: image.extent.width / mask.extent.width,
-                y: image.extent.height / mask.extent.height
-            ))
+        let rawMask = CIImage(cvPixelBuffer: observation.pixelBuffer)
+        let mask = rawMask.transformed(by: CGAffineTransform(
+            scaleX: image.extent.width / rawMask.extent.width,
+            y: image.extent.height / rawMask.extent.height
+        ))
         let radius = Self.blurRadius(forAperture: apertureF)
         let blurred = image.clampedToExtent().applyingGaussianBlur(sigma: Double(radius))
         return Self.blendForeground(image, background: blurred, mask: mask)

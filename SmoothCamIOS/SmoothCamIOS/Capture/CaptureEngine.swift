@@ -417,8 +417,7 @@ final class CaptureEngine: NSObject, ObservableObject {
             zoomFactor = Double(device.videoZoomFactor)
             // Rentang zoom dari perangkat AKTIF (lebih akurat dari capability
             // discovery — mis. kamera depan min 1.0x walau belakang 0.5x).
-            zoomRange = Double(device.minAvailableVideoZoomFactor)
-                ...Double(device.maxAvailableVideoZoomFactor)
+            zoomRange = Double(device.minAvailableVideoZoomFactor)...Double(device.maxAvailableVideoZoomFactor)
             device.unlockForConfiguration()
         } catch {
             state = .error("Tidak dapat mengatur format kamera: \(error.localizedDescription)")
@@ -683,7 +682,7 @@ final class CaptureEngine: NSObject, ObservableObject {
     private func applyMirrorToConnection() {
         guard let connection = movieOutput.connection(with: .video) else { return }
         connection.automaticallyAdjustsVideoMirroring = false
-        connection.isVideoMirroring = mirrorEnabled && isFrontCamera
+        connection.isVideoMirrored = mirrorEnabled && isFrontCamera
     }
 
     // MARK: - Stabilisasi (S07)

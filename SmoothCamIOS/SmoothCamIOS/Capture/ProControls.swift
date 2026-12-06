@@ -113,7 +113,7 @@ enum ProControls {
             device.setFocusModeLocked(lensPosition: lensPosition, completionHandler: nil)
         }
         if let kelvin = settings.whiteBalanceKelvin {
-            let temperatureAndTint = AVCaptureWhiteBalanceTemperatureAndTintValues(
+            let temperatureAndTint = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(
                 temperature: Float(kelvin), tint: 0
             )
             let gains = device.deviceWhiteBalanceGains(for: temperatureAndTint)
