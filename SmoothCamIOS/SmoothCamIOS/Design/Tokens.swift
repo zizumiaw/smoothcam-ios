@@ -111,6 +111,7 @@ enum DSGlass {
     /// fallback — no refraction, same tokens, same contrast.
     @ViewBuilder
     static func panel<Content: View>(clarity: Double, @ViewBuilder content: () -> Content) -> some View {
+        #if swift(>=6.2)
         if #available(iOS 26.0, *) {
             content()
                 .glassEffect(.regular.tint(.white.opacity(0.25 * clarity + 0.1)), in: .rect(cornerRadius: .dsRadiusLG))
@@ -118,6 +119,10 @@ enum DSGlass {
             content()
                 .background(.ultraThinMaterial, in: .rect(cornerRadius: .dsRadiusLG))
         }
+        #else
+        content()
+            .background(.ultraThinMaterial, in: .rect(cornerRadius: .dsRadiusLG))
+        #endif
     }
 }
 
