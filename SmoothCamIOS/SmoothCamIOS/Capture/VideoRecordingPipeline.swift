@@ -326,7 +326,7 @@ final class VideoRecordingPipeline: NSObject {
         switch stats.degradationLevel {
         case .full:
             stats.degradationLevel = .noDenoise
-            DispatchQueue.main.async { [weak self] in
+            Task { @MainActor [weak self] in
                 self?.onDegradeToNoDenoise?()
             }
         case .noDenoise:
@@ -345,7 +345,7 @@ final class VideoRecordingPipeline: NSObject {
         let reason = writer.error?.localizedDescription ?? "writer gagal tanpa pesan"
         stats.fallbackReason = "Pipeline gagal di tengah rekaman: \(reason)"
         isActive = false
-        DispatchQueue.main.async { [weak self] in
+        Task { @MainActor [weak self] in
             self?.onWriterFailed?(reason)
         }
     }
