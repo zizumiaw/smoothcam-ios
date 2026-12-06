@@ -21,6 +21,7 @@ struct GlassCircleButtonStyle: ButtonStyle {
         configuration.label
             .frame(width: diameter, height: diameter)
             .background {
+                #if swift(>=6.2)
                 if #available(iOS 26.0, *) {
                     Circle()
                         .glassEffect(
@@ -34,6 +35,10 @@ struct GlassCircleButtonStyle: ButtonStyle {
                     Circle()
                         .fill(.ultraThinMaterial)
                 }
+                #else
+                Circle()
+                    .fill(.ultraThinMaterial)
+                #endif
             }
             .foregroundStyle(isActive ? Color.dsOnAccent : Color.dsTextOnDark)
             .scaleEffect(configuration.isPressed ? 0.96 : 1.0)
@@ -46,6 +51,7 @@ extension View {
     /// fallback ultraThinMaterial.
     @ViewBuilder
     func dsGlassCapsule(clarity: Double = 0.75, isActive: Bool = false) -> some View {
+        #if swift(>=6.2)
         if #available(iOS 26.0, *) {
             self.glassEffect(
                 .regular.tint(
@@ -57,6 +63,9 @@ extension View {
         } else {
             self.background(.ultraThinMaterial, in: .capsule)
         }
+        #else
+        self.background(.ultraThinMaterial, in: .capsule)
+        #endif
     }
 }
 
