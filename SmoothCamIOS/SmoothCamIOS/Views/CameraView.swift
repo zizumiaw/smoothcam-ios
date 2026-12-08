@@ -799,8 +799,17 @@ struct CameraPreviewView: UIViewRepresentable {
     func updateUIView(_ uiView: PreviewView, context: Context) {
         context.coordinator.onTap = onTap
         // Mirror preview kamera depan (isVideoMirrored pada koneksi layer).
-        uiView.videoPreviewLayer.connection?.isVideoMirrored =
-            mirrorEnabled && isFrontCamera
+        // PERBAIKAN CRASH 8 Des 2026 (log SmoothCamIOS-2026-12-08-152117.ips,
+        // SIGABRT di 0,2 detik): menyetel isVideoMirrored MELEMPAR
+        // NSException bila koneksi belum punya input port (sesi belum
+        // dikonfigurasi — updateUIView dipanggil SwiftUI sebelum sesi
+        // siap) atau bila mirroring tidak didukung. Wajib dijaga dengan
+        // inputPorts + isVideoMirroringSupported sebelum menyetel.
+        if let connection = uiView.videoPreviewLayer.connection,
+           !connection.inputPorts.isEmpty,
+           connection.isVideoMirroringSupported {
+            connection.isVideoMirrored = mirrorEnabled && isFrontCamera
+        }
         // Rotasi koreksi Soft EIS / Horizon (di sekitar tengah view) +
         // sedikit zoom untuk menutup sudut kosong.
         if rotationDegrees != 0 {
