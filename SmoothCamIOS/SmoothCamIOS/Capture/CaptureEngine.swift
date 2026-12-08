@@ -687,7 +687,13 @@ final class CaptureEngine: NSObject, ObservableObject {
     private func applyMirrorToConnection() {
         guard let connection = movieOutput.connection(with: .video) else { return }
         connection.automaticallyAdjustsVideoMirroring = false
-        connection.isVideoMirrored = mirrorEnabled && isFrontCamera
+        // PERBAIKAN CRASH 8 Des 2026 (log SmoothCamIOS-2026-12-08-152117.ips):
+        // isVideoMirrored MELEMPAR NSException bila mirroring tidak
+        // didukung koneksi ini (mis. kamera belakang) — hanya setel bila
+        // didukung. Penjaga yang sama ada di CameraPreviewView.updateUIView.
+        if connection.isVideoMirroringSupported {
+            connection.isVideoMirrored = mirrorEnabled && isFrontCamera
+        }
     }
 
     // MARK: - Stabilisasi (S07)
