@@ -31,6 +31,10 @@ final class CaptureStore {
         videoAssetLocalID: String? = nil,
         thumbnailData: Data? = nil
     ) -> CaptureSession {
+        // Lensa TIDAK dipasang di init: SwiftData MENJEBAK bila relasi
+        // disetel sebelum objeknya dimasukkan ke ModelContext (crash
+        // audit 7–8 Des 2026 — lihat DiagnosticsService). Urutan wajib:
+        // buat session tanpa lens, insert, baru pasang lens.
         let session = CaptureSession(
             mode: mode,
             stabilizationMode: stabilizationMode,
@@ -41,10 +45,10 @@ final class CaptureStore {
             fps: fps,
             photoAssetLocalID: photoAssetLocalID,
             videoAssetLocalID: videoAssetLocalID,
-            thumbnailData: thumbnailData,
-            lens: lens
+            thumbnailData: thumbnailData
         )
         context.insert(session)
+        session.lens = lens
         try? context.save()
         return session
     }
