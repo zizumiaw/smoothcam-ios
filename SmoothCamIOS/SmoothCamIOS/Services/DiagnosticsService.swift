@@ -124,6 +124,14 @@ final class DiagnosticsService: ObservableObject {
             (ramMB >= 6_144 && caps.supports4K60 && processorCount >= 6) ? .ai : .lite
         let glass: GlassQuality = engine == .ai ? .full : .powerSaving
 
+        // PERBAIKAN CRASH 7–8 Des 2026 (log SmoothCamIOS-2026-12-07-191141.ips
+        // dan SmoothCamIOS-2026-12-08-145156.ips — EXC_BREAKPOINT di
+        // Lens.profile.setter dari map ini): SwiftData MENJEBAK bila relasi
+        // @Model disetel sebelum objeknya dimasukkan ke ModelContext.
+        // Jadi di sini TIDAK ADA relasi yang dipasang: Lens dibuat tanpa
+        // profile, report dibuat tanpa profile, dan profile.lenses /
+        // profile.report TIDAK disentuh. Semua relasi dipasang di
+        // saveResult(in:), SETELAH semua objek dimasukkan ke context.
         let profile = DeviceProfile(
             cpuModel: cpuModel,
             gpuModel: gpuName,
@@ -140,11 +148,9 @@ final class DiagnosticsService: ObservableObject {
         let lenses = caps.lensRows.map {
             Lens(
                 type: $0.type, minZoom: $0.minZoom, maxZoom: $0.maxZoom,
-                supports4K: $0.supports4K, deviceTypeRaw: $0.deviceTypeRaw,
-                profile: profile
+                supports4K: $0.supports4K, deviceTypeRaw: $0.deviceTypeRaw
             )
         }
-        profile.lenses = lenses
         let report = DiagnosticReport(
             lensesJSON: Self.jsonData(caps.lensesJSON),
             sensorsJSON: Self.jsonData([
@@ -158,10 +164,8 @@ final class DiagnosticsService: ObservableObject {
                 "supports4K60": caps.supports4K60,
                 "supportsSlowMotion": caps.supportsSlowMotion,
                 "hasOIS": caps.hasOIS,
-            ]),
-            profile: profile
+            ])
         )
-        profile.report = report
 
         resultLenses = lenses
         resultReport = report
@@ -170,11 +174,22 @@ final class DiagnosticsService: ObservableObject {
 
     /// Menulis hasil audit (yang sudah dibangun runAudit) ke SwiftData.
     /// Dipanggil dari AuditView saat pengguna mengetuk "Lanjutkan".
+    /// URUTAN INI WAJIB: masukkan objek ke context DULU, baru pasang
+    /// relasi — memasang relasi sebelum insert adalah yang membuat
+    /// aplikasi force close di audit (lihat komentar di runAudit).
     func saveResult(in context: ModelContext) {
         guard let profile = result else { return }
         context.insert(profile)
-        for lens in resultLenses { context.insert(lens) }
-        if let report = resultReport { context.insert(report) }
+        for lens in resultLenses {
+            context.insert(lens)
+            lens.profile = profile
+        }
+        profile.lenses = resultLenses
+        if let report = resultReport {
+            context.insert(report)
+            report.profile = profile
+            profile.report = report
+        }
         try? context.save()
     }
 
