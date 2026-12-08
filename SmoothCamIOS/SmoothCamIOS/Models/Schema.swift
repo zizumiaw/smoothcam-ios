@@ -153,10 +153,17 @@ final class Lens {
     var createdAt: Date
     var updatedAt: Date
 
-    var profile: DeviceProfile?
+    // Relasi ke DeviceProfile. PENTING: properti ini punya nilai default
+    // nil dan TIDAK PERNAH disetel di init — SwiftData MENJEBAK
+    // (EXC_BREAKPOINT, SIGTRAP) bila relasi disetel sebelum objeknya
+    // dimasukkan ke ModelContext. Crash 7–8 Des 2026 membuktikannya
+    // (log SmoothCamIOS-2026-12-07-191141.ips: Lens.profile.setter
+    // di DiagnosticsService.runAudit). Relasi dipasang SETELAH insert,
+    // di DiagnosticsService.saveResult(in:).
+    var profile: DeviceProfile? = nil
 
     init(id: UUID = UUID(), type: LensType, minZoom: Double, maxZoom: Double,
-         supports4K: Bool, deviceTypeRaw: String, profile: DeviceProfile? = nil) {
+         supports4K: Bool, deviceTypeRaw: String) {
         self.id = id
         self.type = type
         self.minZoom = minZoom
@@ -165,7 +172,7 @@ final class Lens {
         self.deviceTypeRaw = deviceTypeRaw
         self.createdAt = Date()
         self.updatedAt = Date()
-        self.profile = profile
+        // profile sengaja TIDAK disetel di sini (lihat komentar di atas).
     }
 }
 
@@ -188,14 +195,16 @@ final class CaptureSession {
     var createdAt: Date
     var updatedAt: Date
 
-    var lens: Lens?
+    // Relasi ke Lens. Aturan yang sama seperti Lens.profile (lihat di
+    // atas): nil di init, dipasang SETELAH insert ke ModelContext.
+    var lens: Lens? = nil
 
     init(id: UUID = UUID(), mode: CameraMode,
          stabilizationMode: StabilizationMode, apertureF: Double? = nil,
          engine: EngineTier? = nil, startedAt: Date = Date(),
          durationS: Double? = nil, resolution: String, fps: Int,
          photoAssetLocalID: String? = nil, videoAssetLocalID: String? = nil,
-         thumbnailData: Data? = nil, lens: Lens? = nil) {
+         thumbnailData: Data? = nil) {
         self.id = id
         self.mode = mode
         self.stabilizationMode = stabilizationMode
@@ -210,7 +219,7 @@ final class CaptureSession {
         self.thumbnailData = thumbnailData
         self.createdAt = Date()
         self.updatedAt = Date()
-        self.lens = lens
+        // lens sengaja TIDAK disetel di sini (lihat komentar di atas).
     }
 }
 
@@ -227,11 +236,13 @@ final class DiagnosticReport {
     var createdAt: Date
     var updatedAt: Date
 
-    var profile: DeviceProfile?
+    // Relasi ke DeviceProfile. Aturan yang sama seperti Lens.profile
+    // (lihat di atas): nil di init, dipasang SETELAH insert ke ModelContext.
+    var profile: DeviceProfile? = nil
 
     init(id: UUID = UUID(), lensesJSON: Data, sensorsJSON: Data,
          encoderCapsJSON: Data, generatedAt: Date = Date(),
-         isSaved: Bool = false, profile: DeviceProfile? = nil) {
+         isSaved: Bool = false) {
         self.id = id
         self.lensesJSON = lensesJSON
         self.sensorsJSON = sensorsJSON
@@ -240,7 +251,7 @@ final class DiagnosticReport {
         self.isSaved = isSaved
         self.createdAt = Date()
         self.updatedAt = Date()
-        self.profile = profile
+        // profile sengaja TIDAK disetel di sini (lihat komentar di atas).
     }
 }
 
