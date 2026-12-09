@@ -419,6 +419,7 @@ struct CameraView: View {
             CameraPreviewView(
                 session: engine.session,
                 sessionRunning: engine.sessionIsRunning,
+                sessionConfiguring: engine.sessionConfiguring,
                 mirrorEnabled: engine.mirrorEnabled,
                 isFrontCamera: engine.isFrontCamera,
                 rotationDegrees: previewRotationDegrees,
@@ -781,6 +782,9 @@ struct CameraPreviewView: UIViewRepresentable {
     /// sebelum startRunning() selesai MELEMPAR NSException walau guard
     /// inputPorts + isVideoMirroringSupported lolos (log v4 9 Des 2026).
     var sessionRunning: Bool = false
+    /// True saat engine sedang configureSession — mirroring tidak boleh
+    /// disentuh selama konfigurasi terbuka (log crash v4, 9 Des 2026).
+    var sessionConfiguring: Bool = false
     var mirrorEnabled: Bool = false
     var isFrontCamera: Bool = false
     /// Rotasi koreksi preview (derajat) untuk Soft EIS / Horizon Lock —
@@ -817,6 +821,7 @@ struct CameraPreviewView: UIViewRepresentable {
         // otomatis kamera depan). Hanya setel bila nilai berubah.
         let wantMirror = mirrorEnabled && isFrontCamera
         if sessionRunning,
+           !sessionConfiguring,
            context.coordinator.lastMirrorApplied != wantMirror,
            let connection = uiView.videoPreviewLayer.connection,
            !connection.inputPorts.isEmpty,
