@@ -128,6 +128,12 @@ final class CaptureEngine: NSObject, ObservableObject {
     /// Apakah sesi capture sudah berjalan. CameraPreviewView hanya boleh
     /// menyentuh isVideoMirrored setelah ini true (lihat updateUIView).
     @Published private(set) var sessionIsRunning = false
+    /// True saat configureSession sedang berjalan (beginConfiguration …
+    /// commitConfiguration belum kembali). Mirroring tidak boleh disentuh
+    /// selama konfigurasi terbuka — koneksi bisa melempar NSException
+    /// walau sesi sudah running (rekonfigurasi saat ganti kamera/mode).
+    /// Lihat log crash v4 (9 Des 2026) + spek replica/v5-mirror-crash-fix.md.
+    @Published private(set) var sessionConfiguring = false
     @Published private(set) var mode: CameraMode = .photo
     @Published private(set) var isRecording = false
     @Published private(set) var recordingStartedAt: Date?
@@ -330,7 +336,13 @@ final class CaptureEngine: NSObject, ObservableObject {
         self.currentLens = lens
         self.isFrontCamera = lens?.type == .front
         state = .configuring
+        sessionConfiguring = true
         session.beginConfiguration()
+        // Defer jalan LIFO: yang didaftarkan TERAKHIR dieksekusi PERTAMA —
+        // jadi commitConfiguration() jalan dulu, baru flag jatuh. Urutan
+        // ini penting: mirror hanya boleh disentuh setelah konfigurasi
+        // benar-benar di-commit (log crash v4, 9 Des 2026).
+        defer { sessionConfiguring = false }
         defer { session.commitConfiguration() }
         session.sessionPreset = .inputPriority
 
@@ -699,10 +711,12 @@ final class CaptureEngine: NSObject, ObservableObject {
         // MELEMPAR NSException bila sesi BELUM BERJALAN, walau inputPorts
         // ada dan isVideoMirroringSupported true. Jadi: hanya setel bila
         // sesi berjalan + koneksi punya input port + mirroring didukung.
-        // Dipanggil dari configureSession (no-op bila sesi belum jalan —
-        // startSession menerapkannya lagi setelah startRunning) dan dari
-        // setMirrorEnabled (tombol Mirror, sesi sudah jalan).
+        // Dipanggil dari configureSession (no-op bila sesi belum jalan ATAU
+        // konfigurasi masih terbuka — startSession menerapkannya lagi
+        // setelah startRunning, updateUIView setelah configuring selesai)
+        // dan dari setMirrorEnabled (tombol Mirror, sesi sudah jalan).
         guard session.isRunning,
+              !sessionConfiguring,
               let connection = movieOutput.connection(with: .video),
               !connection.inputPorts.isEmpty,
               connection.isVideoMirroringSupported else { return }
