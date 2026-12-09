@@ -418,6 +418,7 @@ struct CameraView: View {
         } else {
             CameraPreviewView(
                 session: engine.session,
+                sessionRunning: engine.sessionIsRunning,
                 mirrorEnabled: engine.mirrorEnabled,
                 isFrontCamera: engine.isFrontCamera,
                 rotationDegrees: previewRotationDegrees,
@@ -775,6 +776,11 @@ struct CameraView: View {
 
 struct CameraPreviewView: UIViewRepresentable {
     let session: AVCaptureSession
+    /// Apakah sesi sudah berjalan. Mirroring HANYA boleh disentuh setelah
+    /// sesi berjalan (lihat updateUIView) — menyetel isVideoMirrored
+    /// sebelum startRunning() selesai MELEMPAR NSException walau guard
+    /// inputPorts + isVideoMirroringSupported lolos (log v4 9 Des 2026).
+    var sessionRunning: Bool = false
     var mirrorEnabled: Bool = false
     var isFrontCamera: Bool = false
     /// Rotasi koreksi preview (derajat) untuk Soft EIS / Horizon Lock —
@@ -799,16 +805,25 @@ struct CameraPreviewView: UIViewRepresentable {
     func updateUIView(_ uiView: PreviewView, context: Context) {
         context.coordinator.onTap = onTap
         // Mirror preview kamera depan (isVideoMirrored pada koneksi layer).
-        // PERBAIKAN CRASH 8 Des 2026 (log SmoothCamIOS-2026-12-08-152117.ips,
-        // SIGABRT di 0,2 detik): menyetel isVideoMirrored MELEMPAR
-        // NSException bila koneksi belum punya input port (sesi belum
-        // dikonfigurasi — updateUIView dipanggil SwiftUI sebelum sesi
-        // siap) atau bila mirroring tidak didukung. Wajib dijaga dengan
-        // inputPorts + isVideoMirroringSupported sebelum menyetel.
-        if let connection = uiView.videoPreviewLayer.connection,
+        // PERBAIKAN CRASH 9 Des 2026 (log SmoothCamIOS-2026-12-09-144722.ips,
+        // SIGABRT 0,19 dtk setelah launch — v4 MASIH crash di titik yang
+        // sama): guard v4 (inputPorts + isVideoMirroringSupported) LOLOS,
+        // tapi setter isVideoMirrored tetap MELEMPAR NSException karena
+        // sesi BELUM BERJALAN saat SwiftUI pertama kali memanggil
+        // updateUIView (startRunning() masih antre di session queue).
+        // Aturan baru: JANGAN PERNAH sentuh mirroring sebelum sesi berjalan.
+        // Selama sesi belum jalan, preview mengandalkan
+        // automaticallyAdjustsVideoMirroring (default true = cermin
+        // otomatis kamera depan). Hanya setel bila nilai berubah.
+        let wantMirror = mirrorEnabled && isFrontCamera
+        if sessionRunning,
+           context.coordinator.lastMirrorApplied != wantMirror,
+           let connection = uiView.videoPreviewLayer.connection,
            !connection.inputPorts.isEmpty,
            connection.isVideoMirroringSupported {
-            connection.isVideoMirrored = mirrorEnabled && isFrontCamera
+            connection.automaticallyAdjustsVideoMirroring = false
+            connection.isVideoMirrored = wantMirror
+            context.coordinator.lastMirrorApplied = wantMirror
         }
         // Rotasi koreksi Soft EIS / Horizon (di sekitar tengah view) +
         // sedikit zoom untuk menutup sudut kosong.
@@ -828,6 +843,10 @@ struct CameraPreviewView: UIViewRepresentable {
 
     final class Coordinator: NSObject {
         var onTap: ((CGPoint, CGPoint) -> Void)?
+        /// Nilai mirror terakhir yang sudah diterapkan ke koneksi preview —
+        /// supaya updateUIView tidak menyetel ulang isVideoMirrored di tiap
+        /// update (tiap setel berisiko melempar bila koneksi belum siap).
+        var lastMirrorApplied: Bool?
 
         init(onTap: ((CGPoint, CGPoint) -> Void)?) {
             self.onTap = onTap
