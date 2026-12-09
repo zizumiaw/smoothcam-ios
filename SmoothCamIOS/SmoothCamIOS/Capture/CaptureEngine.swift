@@ -125,6 +125,9 @@ final class CaptureEngine: NSObject, ObservableObject {
     // MARK: Published (dibaca CameraView / ReviewSheet / panel)
 
     @Published private(set) var state: EngineState = .idle
+    /// Apakah sesi capture sudah berjalan. CameraPreviewView hanya boleh
+    /// menyentuh isVideoMirrored setelah ini true (lihat updateUIView).
+    @Published private(set) var sessionIsRunning = false
     @Published private(set) var mode: CameraMode = .photo
     @Published private(set) var isRecording = false
     @Published private(set) var recordingStartedAt: Date?
@@ -627,8 +630,13 @@ final class CaptureEngine: NSObject, ObservableObject {
     func startSession() {
         guard !session.isRunning, state == .ready else { return }
         let box = sessionBox
-        sessionQueue.async {
+        sessionQueue.async { [weak self] in
             box.session.startRunning()
+            // startRunning() baru kembali setelah sesi berjalan — koneksi
+            // sudah live, baru aman setel mirroring (lihat 9 Des 2026:
+            // menyetel sebelum sesi jalan MELEMPAR NSException).
+            self?.applyMirrorToConnection()
+            DispatchQueue.main.async { self?.sessionIsRunning = true }
         }
     }
 
@@ -636,8 +644,9 @@ final class CaptureEngine: NSObject, ObservableObject {
         guard session.isRunning else { return }
         stabilization.stopMotion()
         let box = sessionBox
-        sessionQueue.async {
+        sessionQueue.async { [weak self] in
             box.session.stopRunning()
+            DispatchQueue.main.async { self?.sessionIsRunning = false }
         }
     }
 
@@ -685,15 +694,20 @@ final class CaptureEngine: NSObject, ObservableObject {
     }
 
     private func applyMirrorToConnection() {
-        guard let connection = movieOutput.connection(with: .video) else { return }
+        // PERBAIKAN CRASH 9 Des 2026 (log SmoothCamIOS-2026-12-09-144722.ips,
+        // v4 MASIH SIGABRT di updateUIView 0,19 dtk): menyetel isVideoMirrored
+        // MELEMPAR NSException bila sesi BELUM BERJALAN, walau inputPorts
+        // ada dan isVideoMirroringSupported true. Jadi: hanya setel bila
+        // sesi berjalan + koneksi punya input port + mirroring didukung.
+        // Dipanggil dari configureSession (no-op bila sesi belum jalan —
+        // startSession menerapkannya lagi setelah startRunning) dan dari
+        // setMirrorEnabled (tombol Mirror, sesi sudah jalan).
+        guard session.isRunning,
+              let connection = movieOutput.connection(with: .video),
+              !connection.inputPorts.isEmpty,
+              connection.isVideoMirroringSupported else { return }
         connection.automaticallyAdjustsVideoMirroring = false
-        // PERBAIKAN CRASH 8 Des 2026 (log SmoothCamIOS-2026-12-08-152117.ips):
-        // isVideoMirrored MELEMPAR NSException bila mirroring tidak
-        // didukung koneksi ini (mis. kamera belakang) — hanya setel bila
-        // didukung. Penjaga yang sama ada di CameraPreviewView.updateUIView.
-        if connection.isVideoMirroringSupported {
-            connection.isVideoMirrored = mirrorEnabled && isFrontCamera
-        }
+        connection.isVideoMirrored = mirrorEnabled && isFrontCamera
     }
 
     // MARK: - Stabilisasi (S07)
