@@ -278,6 +278,22 @@ final class VideoRecordingPipeline: NSObject {
         stats.framesReceived += 1
         windowReceived += 1
 
+        // PERBAIKAN 10 Des 2026 (layar hitam mode Cinematic): jangan
+        // beri writer frame yang extent-nya tak berhingga/kosong
+        // (mis. hasil blend bokeh yang tidak di-crop — lihat
+        // BokehEngine). fitToVideoSize menghitung skala dari extent
+        // begitu (0/NaN) dan render ke pixel buffer gagal / merusak
+        // writer. Buang frame ini saja dan hitung sebagai drop —
+        // processor sudah jatuh ke frame mentah yang valid.
+        let extent = image.extent
+        guard !extent.isNull, !extent.isInfinite,
+              extent.width.isFinite, extent.height.isFinite,
+              extent.width > 0, extent.height > 0 else {
+            stats.framesDropped += 1
+            noteDrop()
+            return
+        }
+
         // Level halfFrameRate: tulis tiap frame ke-2 saja.
         if stats.degradationLevel == .halfFrameRate, stats.framesReceived % 2 == 0 {
             stats.framesDropped += 1

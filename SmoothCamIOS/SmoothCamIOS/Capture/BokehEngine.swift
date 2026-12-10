@@ -148,14 +148,34 @@ final class BokehEngine: NSObject, ObservableObject {
         }
 
         // 3. Komposit: latar blur + subjek tajam via mask orang.
+        // PERBAIKAN 10 Des 2026 (layar hitam mode Cinematic): JANGAN
+        // biarkan gambar hasil blur punya extent TAK BERHINGGA.
+        // `clampedToExtent()` membuat extent tak berhingga; bila gambar
+        // itu masuk sebagai background CIBlendWithMask, output blend ikut
+        // tak berhingga — lalu ProcessedPreviewView menghitung skala dari
+        // extent tak berhingga (skala 0, lebar NaN) dan tidak ada satu
+        // piksel pun yang tergambar: preview hitam total sejak frame
+        // pertama. Jadi blur selalu di-crop kembali ke extent sumber,
+        // dan hasil blend pun di-crop ke extent sumber.
+        // Blur jalan di setengah resolusi (sigma ikut diskala) supaya
+        // iPhone 12 tidak kewalahan blur 4K penuh tiap frame — latar
+        // yang di-blur tidak butuh ketajaman penuh.
         let rawMask = CIImage(cvPixelBuffer: observation.pixelBuffer)
         let mask = rawMask.transformed(by: CGAffineTransform(
             scaleX: source.extent.width / rawMask.extent.width,
             y: source.extent.height / rawMask.extent.height
         ))
         let radius = Self.blurRadius(forAperture: apertureF)
-        let blurred = source.clampedToExtent().applyingGaussianBlur(sigma: Double(radius))
+        let blurScale: CGFloat = 0.5
+        let blurredSmall = source
+            .transformed(by: CGAffineTransform(scaleX: blurScale, y: blurScale))
+            .clampedToExtent()
+            .applyingGaussianBlur(sigma: Double(radius) * blurScale)
+        let blurred = blurredSmall
+            .transformed(by: CGAffineTransform(scaleX: 1 / blurScale, y: 1 / blurScale))
+            .cropped(to: source.extent)
         let blended = Self.blendForeground(source, background: blurred, mask: mask)
+            .cropped(to: source.extent)
 
         // 4. Face tracking (di-throttle: maks 1x per 150 ms).
         if faceTrackingEnabled,
@@ -187,8 +207,16 @@ final class BokehEngine: NSObject, ObservableObject {
             y: image.extent.height / rawMask.extent.height
         ))
         let radius = Self.blurRadius(forAperture: apertureF)
-        let blurred = image.clampedToExtent().applyingGaussianBlur(sigma: Double(radius))
+        // PERBAIKAN 10 Des 2026 (layar hitam mode Cinematic): crop hasil
+        // blur + hasil blend ke extent gambar asli — `clampedToExtent()`
+        // membuat extent tak berhingga dan CIBlendWithMask mewarisinya,
+        // sehingga preview MTKView menghitung transform NaN dan hitam.
+        // Lihat catatan yang sama di process() di atas.
+        let blurred = image.clampedToExtent()
+            .applyingGaussianBlur(sigma: Double(radius))
+            .cropped(to: image.extent)
         return Self.blendForeground(image, background: blurred, mask: mask)
+            .cropped(to: image.extent)
     }
 
     /// Minta reset pengukuran (dipanggil saat masuk mode Cinematic /

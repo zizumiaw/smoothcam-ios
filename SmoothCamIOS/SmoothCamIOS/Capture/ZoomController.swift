@@ -133,9 +133,22 @@ final class ZoomController {
 
     /// Atur zoom dengan ramp halus (kurva dari preferensi).
     /// Dipanggil dari roda zoom & tap 0.5x.
-    func setZoomFactor(_ target: Double, on device: AVCaptureDevice?) {
-        guard let device else { return }
-        let clamped = min(max(target, range.lowerBound), range.upperBound)
+    /// Mengembalikan true bila ramp benar-benar diterapkan ke perangkat.
+    @discardableResult
+    func setZoomFactor(_ target: Double, on device: AVCaptureDevice?) -> Bool {
+        guard let device else { return false }
+        // PERBAIKAN 10 Des 2026 (0.5x tidak pindah): jepit JUGA ke rentang
+        // perangkat AKTIF, bukan hanya rentang kapabilitas discovery.
+        // Kamera depan min 1.0x — ramp ke 0.5x di sana dijepit perangkat
+        // dan diam-diam tidak jalan, sementara `factor` lama tetap
+        // dilaporkan 0.5x. Perangkat virtual (Triple/DualCamera) min-nya
+        // 0.5x, jadi jalur ultrawide normal tidak terpengaruh.
+        let deviceLower = Double(device.minAvailableVideoZoomFactor)
+        let deviceUpper = Double(device.maxAvailableVideoZoomFactor)
+        let lower = max(range.lowerBound, deviceLower)
+        let upper = min(range.upperBound, deviceUpper)
+        guard lower <= upper else { return false }
+        let clamped = min(max(target, lower), upper)
         let distance = abs(clamped - factor)
         let rate = curve.rampRate(forDistance: max(distance, 0.1))
         do {
@@ -143,11 +156,16 @@ final class ZoomController {
             device.ramp(toVideoZoomFactor: CGFloat(clamped), withRate: rate)
             device.unlockForConfiguration()
         } catch {
-            // Gagal kunci perangkat (mis. sedang rekonfigurasi) — abaikan,
-            // faktor tetap dilaporkan apa adanya.
+            // PERBAIKAN 10 Des 2026: JANGAN laporkan faktor baru bila kunci
+            // perangkat gagal — sebelumnya `factor = clamped` tetap jalan
+            // walau ramp tidak pernah diterapkan (UI mengklaim 0.5x padahal
+            // lensa tidak pindah, tanpa toast).
+            fallbackNote = "Gagal mengatur zoom — coba lagi."
+            return false
         }
         factor = clamped
         fallbackNote = nil
+        return true
     }
 
     /// Pindah ke lensa target. Mengembalikan true bila pindah bisa dilakukan
@@ -158,18 +176,31 @@ final class ZoomController {
     /// - `isRecording`: bila true, JANGAN rekonfigurasi sesi.
     /// - `switchPhysicalDevice`: closure yang dipakai CaptureEngine untuk
     ///   mengganti perangkat fisik (hanya dipanggil bila tidak merekam).
+    ///   Mengembalikan true bila rekonfigurasi berhasil — dipakai untuk
+    ///   menyinkronkan `factor` (perangkat ultrawide fisik punya
+    ///   videoZoomFactor 1.0x untuk FOV 0.5x).
     func switchToLens(
         _ lens: LensType,
         on device: AVCaptureDevice?,
         isRecording: Bool,
-        switchPhysicalDevice: ((LensType) -> Void)? = nil
+        switchPhysicalDevice: ((LensType) -> Bool)? = nil
     ) -> Bool {
         guard let device else { return false }
         switch lens {
         case .ultrawide:
             // Virtual device: ramp ke 0.5x = pindah lensa mulus.
             if capability.hasVirtualDevice {
-                setZoomFactor(0.5, on: device)
+                // PERBAIKAN 10 Des 2026 (0.5x tidak pindah): verifikasi
+                // ramp BENAR-BENAR sampai 0.5x. setZoomFactor bisa menjepit
+                // target ke 1.0x (rentang perangkat aktif) atau gagal kunci
+                // — dua-duanya dulu dilaporkan sukses diam-diam.
+                guard setZoomFactor(0.5, on: device),
+                      abs(factor - 0.5) < 0.01 else {
+                    if fallbackNote == nil {
+                        fallbackNote = "Lensa ultrawide tidak tersedia di kamera ini."
+                    }
+                    return false
+                }
                 return true
             }
             if isRecording {
@@ -179,8 +210,17 @@ final class ZoomController {
                 setZoomFactor(Double(device.minAvailableVideoZoomFactor), on: device)
                 return false
             }
-            switchPhysicalDevice?(.ultrawide)
-            return true
+            // PERBAIKAN 10 Des 2026: propagasikan hasil closure — bila
+            // rekonfigurasi gagal (mis. lensa tidak ketemu di profile),
+            // jangan klaim sukses dan jangan sinkronkan faktor.
+            let switched = switchPhysicalDevice?(.ultrawide) ?? false
+            if switched {
+                // Faktor UI 0.5x (perangkat fisik ultrawide: videoZoomFactor
+                // 1.0x = FOV 0.5x — laporkan dalam skala UI, bukan perangkat).
+                factor = 0.5
+                fallbackNote = nil
+            }
+            return switched
         case .wide:
             if capability.hasVirtualDevice {
                 setZoomFactor(1.0, on: device)
@@ -190,8 +230,12 @@ final class ZoomController {
                 setZoomFactor(1.0, on: device)
                 return true
             }
-            switchPhysicalDevice?(.wide)
-            return true
+            let switched = switchPhysicalDevice?(.wide) ?? false
+            if switched {
+                factor = 1.0
+                fallbackNote = nil
+            }
+            return switched
         case .tele:
             if capability.hasVirtualDevice {
                 // Ambang tele virtual device biasanya ~2x–3x; ramp ke 3x.
@@ -203,8 +247,12 @@ final class ZoomController {
                 setZoomFactor(min(3.0, range.upperBound), on: device)
                 return false
             }
-            switchPhysicalDevice?(.tele)
-            return true
+            let switched = switchPhysicalDevice?(.tele) ?? false
+            if switched {
+                factor = min(3.0, range.upperBound)
+                fallbackNote = nil
+            }
+            return switched
         case .front:
             // Ganti depan/belakang bukan lewat zoom — ditangani switchCamera.
             return false

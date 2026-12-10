@@ -97,6 +97,11 @@ final class StabilizationEngine: ObservableObject {
         if let deviceInput = connection.inputPorts.first?.input as? AVCaptureDeviceInput {
             return deviceInput.device.activeFormat.isVideoStabilizationModeSupported(mode)
         }
+        // PERBAIKAN 10 Des 2026: koneksi tanpa input port — jangan panggil
+        // isVideoStabilizationSupported (getter AVCaptureConnection
+        // berisiko melempar NSException pada koneksi tanpa port, pola yang
+        // sama dengan crash rotasi 10 Des 2026); anggap tidak didukung.
+        guard !connection.inputPorts.isEmpty else { return false }
         return connection.isVideoStabilizationSupported
     }
 

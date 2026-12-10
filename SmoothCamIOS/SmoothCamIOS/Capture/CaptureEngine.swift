@@ -149,6 +149,14 @@ final class CaptureEngine: NSObject, ObservableObject {
     @Published private(set) var isFrontCamera = false
     @Published private(set) var mirrorEnabled = false
     @Published private(set) var useProcessedPreview = false
+    /// PERBAIKAN 10 Des 2026 (layar hitam mode Cinematic): true bila
+    /// preview olahan dimatikan paksa karena pemrosesan gagal total
+    /// (bokeh gagal beruntun / tidak ada frame masuk / Metal tidak
+    /// tersedia). Selama flag ini nyala, refreshProcessingFlag TIDAK
+    /// menyalakan lagi preview olahan — supaya fallback ke preview
+    /// standar bertahan. Direset saat pengguna masuk mode Cinematic
+    /// dari awal (setMode) — percobaan baru tiap masuk mode.
+    private var processedPreviewDisabledByFailure = false
     @Published private(set) var proLimits: ProLimits?
     @Published private(set) var clampedProFields: [String] = []
     @Published private(set) var activeFilter: FilterID = .natural
@@ -232,6 +240,16 @@ final class CaptureEngine: NSObject, ObservableObject {
         stabilization.rotationHandler = { [weak self] degrees in
             self?.applyHorizonRotation(degrees)
         }
+        // PERBAIKAN 10 Des 2026 (layar hitam mode Cinematic): bila
+        // pemrosesan frame gagal total, JANGAN biarkan layar hitam —
+        // jatuh ke preview standar (AVCaptureVideoPreviewLayer) +
+        // toast penjelasan. Dipanggil processor di MainActor.
+        processor.onProcessingFailed = { [weak self] message in
+            guard let self, self.useProcessedPreview else { return }
+            self.processedPreviewDisabledByFailure = true
+            self.useProcessedPreview = false
+            self.toastMessage = message
+        }
     }
 
     // MARK: - Pengaturan dari luar (CameraView / panel)
@@ -271,9 +289,21 @@ final class CaptureEngine: NSObject, ObservableObject {
         applyStabilizationToConnection()
         if newMode == .hardware {
             // Kembali ke hardware: putar video kembali ke 0°.
-            if let connection = movieOutput.connection(with: .video) {
-                connection.videoRotationAngle = 0
-            }
+            // PERBAIKAN CRASH 10 Des 2026 (log
+            // SmoothCamIOS-2026-12-10-183302.ips — SIGABRT di
+            // -[AVCaptureConnection isVideoRotationAngleSupported:]):
+            // menyetel videoRotationAngle MELEMPAR NSException bila koneksi
+            // belum punya input port (atau sesi belum berjalan). Guard yang
+            // sama seperti applyHorizonRotation / applyMirrorToConnection.
+            // Dipanggil juga dari loadSettingsFromPreferences SEBELUM
+            // startSession — saat itu guard lolos dengan aman (koneksi
+            // baru default-nya sudah 0°).
+            guard session.isRunning,
+                  !sessionConfiguring,
+                  let connection = movieOutput.connection(with: .video),
+                  !connection.inputPorts.isEmpty,
+                  connection.isVideoRotationAngleSupported(0) else { return }
+            connection.videoRotationAngle = 0
         }
     }
 
@@ -653,8 +683,8 @@ final class CaptureEngine: NSObject, ObservableObject {
             // nonisolated. Lompati ke MainActor via Task (pola yang sama
             // dipakai di 4 tempat lain file ini).
             Task { @MainActor [weak self] in
-                                self?.applyMirrorToConnection()
-                            self?.sessionIsRunning = true
+                self?.applyMirrorToConnection()
+                self?.sessionIsRunning = true
             }
         }
     }
@@ -665,7 +695,7 @@ final class CaptureEngine: NSObject, ObservableObject {
         let box = sessionBox
         sessionQueue.async { [weak self] in
             box.session.stopRunning()
-                        // Pola yang sama seperti startSession: lompat ke MainActor
+            // Pola yang sama seperti startSession: lompat ke MainActor
             // via Task, bukan DispatchQueue.main.async.
             Task { @MainActor [weak self] in
                 self?.sessionIsRunning = false
@@ -680,6 +710,14 @@ final class CaptureEngine: NSObject, ObservableObject {
         // Keluar dari Pro: kembalikan kontrol manual ke otomatis.
         if mode == .pro {
             resetProToAuto()
+        }
+        // PERBAIKAN 10 Des 2026 (layar hitam mode Cinematic): masuk
+        // mode Cinematic dari awal = percobaan baru — buka lagi
+        // preview olahan yang dulu dimatikan paksa karena gagal, dan
+        // reset status sehat processor (bypass bokeh + error).
+        if newMode == .cinematic {
+            processedPreviewDisabledByFailure = false
+            processor.resetProcessingHealth()
         }
         configureSession(mode: newMode, lens: currentLens)
     }
@@ -738,7 +776,14 @@ final class CaptureEngine: NSObject, ObservableObject {
     // MARK: - Stabilisasi (S07)
 
     private func applyStabilizationToConnection() {
-        guard let connection = movieOutput.connection(with: .video) else { return }
+        // PERBAIKAN 10 Des 2026: jangan sentuh koneksi yang belum punya
+        // input port — isVideoStabilizationSupported (dipakai
+        // avStabilizationMode sebagai fallback) MELEMPAR NSException pada
+        // koneksi tanpa port, pola yang sama dengan crash rotasi 10 Des
+        // 2026. Selama configureSession, input sudah ditambahkan sebelum
+        // titik ini, jadi guard ini lolos di jalur normal.
+        guard let connection = movieOutput.connection(with: .video),
+              !connection.inputPorts.isEmpty else { return }
         connection.preferredVideoStabilizationMode =
             stabilization.avStabilizationMode(for: connection)
     }
@@ -750,12 +795,34 @@ final class CaptureEngine: NSObject, ObservableObject {
     /// (koreksi digital M2 yang tertunda), bukan hanya ke preview.
     private func applyHorizonRotation(_ degrees: Double) {
         processor.recordingRotationDegrees = degrees
-        guard let connection = movieOutput.connection(with: .video) else { return }
         guard stabilization.mode == .horizon45 || stabilization.mode == .horizon360 else {
             return
         }
         var angle = degrees.truncatingRemainder(dividingBy: 360)
         if angle < 0 { angle += 360 }
+        // PERBAIKAN CRASH 10 Des 2026 (log
+        // SmoothCamIOS-2026-12-10-183302.ips — EXC_CRASH/SIGABRT di
+        // -[AVCaptureConnection isVideoRotationAngleSupported:], rantai
+        // StabilizationEngine.handleMotion → rotationHandler → sini).
+        // Dua penyebab, dua lapis guard (URUTAN PENTING):
+        // (1) videoRotationAngle HANYA menerima 0/90/180/270 (dok. Apple)
+        // — sudut kontinu gyro (mis. 12,7°) MELEMPAR NSInvalidArgumentException
+        // bila disetel langsung. isVideoRotationAngleSupported(angle)
+        // mengembalikan false untuk sudut begitu, jadi setter tidak pernah
+        // dipanggil untuknya — crash tertutup.
+        // (2) getter isVideoRotationAngleSupported: SENDIRI melempar bila
+        // koneksi belum punya input port, jadi port dicek DULU sebelum
+        // getter dipanggil; sesi harus berjalan + konfigurasi tidak terbuka
+        // (pola yang sama dengan gate mirror v5).
+        // Rotasi kontinu TIDAK hilang: ia tetap diteruskan ke processor
+        // (dibakar ke frame rekaman pipeline, baris pertama di atas) dan
+        // ke rotasi preview — koneksi rekaman hanya memakai sudut diskrit
+        // yang didukung API (praktisnya: 0° saat perangkat level).
+        guard session.isRunning,
+              !sessionConfiguring,
+              let connection = movieOutput.connection(with: .video),
+              !connection.inputPorts.isEmpty,
+              connection.isVideoRotationAngleSupported(CGFloat(angle)) else { return }
         connection.videoRotationAngle = CGFloat(angle)
     }
 
@@ -806,7 +873,17 @@ final class CaptureEngine: NSObject, ObservableObject {
     // MARK: - Zoom & lensa (S08)
 
     func setZoomFactor(_ factor: Double) {
-        zoomController.setZoomFactor(factor, on: videoDevice)
+        // PERBAIKAN 10 Des 2026 (0.5x tidak pindah): hanya publikasikan
+        // faktor bila ramp benar-benar diterapkan ke perangkat — sebelumnya
+        // zoomFactor mengklaim nilai baru walau kunci perangkat gagal
+        // (lihat ZoomController.setZoomFactor), jadi label zoom dan lensa
+        // aktif bisa berbohong.
+        guard zoomController.setZoomFactor(factor, on: videoDevice) else {
+            if let note = zoomController.fallbackNote {
+                toastMessage = note
+            }
+            return
+        }
         zoomFactor = zoomController.factor
         if let note = zoomController.fallbackNote {
             toastMessage = note
@@ -817,22 +894,59 @@ final class CaptureEngine: NSObject, ObservableObject {
     /// M3: face tracking + rack focus dipertahankan di kedua jalur
     /// (virtual ramp maupun ganti perangkat fisik).
     func switchToUltrawide() {
+        // PERBAIKAN 10 Des 2026 (0.5x tidak pindah — iPhone 12): ultrawide
+        // hanya ada di kamera BELAKANG. Di kamera depan, ramp ke 0.5x
+        // dijepit perangkat aktif ke 1.0x (min kamera depan) dan diam-diam
+        // tidak pindah — beri tahu pengguna, jangan diam.
+        guard !isFrontCamera else {
+            toastMessage = "Lensa ultrawide hanya tersedia di kamera belakang."
+            return
+        }
+        guard videoDevice != nil else {
+            toastMessage = "Kamera belum siap — coba lagi sebentar lagi."
+            return
+        }
         let outcome = beginLensSwitch(to: .ultrawide)
         let smooth = zoomController.switchToLens(
             .ultrawide,
             on: videoDevice,
             isRecording: isRecording
         ) { [weak self] lensType in
-            guard let self else { return }
-            let lens = self.profile?.lenses.first(where: { $0.type == lensType })
+            guard let self else { return false }
+            // PERBAIKAN 10 Des 2026: bila lensa tidak ketemu di profile,
+            // JANGAN rekonfigurasi dengan lens nil — configureSession(nil)
+            // jatuh ke kamera wide lagi dan tap 0.5x tampak tidak
+            // melakukan apa-apa, tanpa pesan apa pun.
+            guard let lens = self.profile?.lenses.first(where: { $0.type == lensType }) else {
+                self.toastMessage = "Lensa ultrawide tidak ditemukan di perangkat ini."
+                return false
+            }
             self.configureSession(mode: self.mode, lens: lens)
+            // configureSession hanya sukses bila state kembali .ready.
+            return self.state == .ready
         }
         // Jalur virtual (ramp): tidak ada rekonfigurasi — tracking utuh
         // tanpa jeda; jalur fisik: rekonfigurasi sudah terjadi di closure
         // di atas, fokus diterapkan ulang di finishLensSwitch.
         finishLensSwitch(to: .ultrawide, outcome: outcome)
         if smooth {
+            // PERBAIKAN 10 Des 2026: sinkronkan currentLens. Sebelumnya
+            // jalur virtual TIDAK PERNAH mengubah currentLens (tetap wide),
+            // jadi rekonfigurasi berikutnya (ganti mode / thermal /
+            // histogram / pengaturan) mengembalikan zoom ke 1.0x lewat
+            // startZoom di configureSession — 0.5x "tidak nempel".
+            currentLens = profile?.lenses.first(where: { $0.type == .ultrawide })
+            // zoomController.factor sudah 0.5x di kedua jalur (virtual:
+            // ramp terverifikasi; fisik: disinkronkan switchToLens) —
+            // JANGAN pakai Double(device.videoZoomFactor) mentah di jalur
+            // fisik: perangkat ultrawide fisik menjepitnya ke 1.0x (skala
+            // perangkat sendiri), padahal FOV-nya setara 0.5x.
             zoomFactor = zoomController.factor
+        } else if zoomController.fallbackNote == nil {
+            // switchToLens sudah mengeset fallbackNote/toast bila penyebabnya
+            // diketahui (mis. gagal kunci perangkat); bila belum ada pesan
+            // apa pun, jangan biarkan kegagalan ini diam.
+            toastMessage = "Lensa ultrawide tidak tersedia di perangkat ini."
         }
         if let note = zoomController.fallbackNote {
             toastMessage = note
@@ -929,7 +1043,11 @@ final class CaptureEngine: NSObject, ObservableObject {
     @discardableResult
     private func refreshProcessingFlag() -> Bool {
         processor.mode = mode
-        let needs = processor.needsProcessing
+        // PERBAIKAN 10 Des 2026 (layar hitam mode Cinematic): bila
+        // preview olahan dimatikan paksa karena gagal total, jangan
+        // nyalakan lagi lewat rekonfigurasi sesi — fallback standar
+        // bertahan sampai pengguna masuk mode Cinematic dari awal.
+        let needs = processor.needsProcessing && !processedPreviewDisabledByFailure
         guard needs != useProcessedPreview else { return false }
         useProcessedPreview = needs
         return true
