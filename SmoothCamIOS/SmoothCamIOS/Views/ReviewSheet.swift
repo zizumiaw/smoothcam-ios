@@ -16,9 +16,12 @@ struct ReviewSheet: View {
     var onClose: () -> Void
 
     @State private var showShare = false
-    @State private var showDeleteConfirm = false
-    @State private var showOpenPhotosFallback = false
-    @State private var deleteError: String?
+    /// PERBAIKAN 10 Des 2026 — tiga `.alert` terpisah di view yang sama
+    /// (konfirmasi hapus, fallback buka Foto, error hapus) punya masalah
+    /// yang sama seperti sheet ganda di CameraView: hanya satu presentasi
+    /// alert yang tampil, jadi alert yang salah bisa muncul atau konfirmasi
+    /// hapus tidak pernah tampil. Sekarang satu `.alert(item:)` + enum.
+    @State private var activeAlert: ReviewAlert?
     @State private var isDeleting = false
 
     private var session: CaptureSession { item.session }
@@ -37,24 +40,47 @@ struct ReviewSheet: View {
         .sheet(isPresented: $showShare) {
             ActivityView(activityItems: shareItems)
         }
-        .alert("Hapus hasil ini?", isPresented: $showDeleteConfirm) {
-            Button("Hapus", role: .destructive) { deleteResult() }
-            Button("Batal", role: .cancel) {}
-        } message: {
-            Text("Hasil ini juga dihapus dari Foto. Tindakan ini tidak bisa dibatalkan.")
+        // PERBAIKAN 10 Des 2026 — satu alert untuk ketiga kondisi (lihat
+        // komentar di activeAlert); isi dipilih dari enum supaya alert yang
+        // tampil selalu yang diminta tombolnya.
+        .alert(item: $activeAlert) { alert in
+            switch alert {
+            case .deleteConfirm:
+                Alert(
+                    title: Text("Hapus hasil ini?"),
+                    message: Text("Hasil ini juga dihapus dari Foto. Tindakan ini tidak bisa dibatalkan."),
+                    primaryButton: .destructive(Text("Hapus")) { deleteResult() },
+                    secondaryButton: .cancel(Text("Batal"))
+                )
+            case .openPhotosFallback:
+                Alert(
+                    title: Text("Sudah tersimpan di Foto"),
+                    message: Text("Aplikasi Foto tidak bisa dibuka dari sini, tapi hasilmu sudah tersimpan di perpustakaan Foto."),
+                    dismissButton: .cancel(Text("OK"))
+                )
+            case .deleteError(let message):
+                Alert(
+                    title: Text("Gagal menghapus"),
+                    message: Text(message),
+                    dismissButton: .cancel(Text("OK"))
+                )
+            }
         }
-        .alert("Sudah tersimpan di Foto", isPresented: $showOpenPhotosFallback) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text("Aplikasi Foto tidak bisa dibuka dari sini, tapi hasilmu sudah tersimpan di perpustakaan Foto.")
-        }
-        .alert("Gagal menghapus", isPresented: Binding(
-            get: { deleteError != nil },
-            set: { if !$0 { deleteError = nil } }
-        )) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(deleteError ?? "Terjadi kesalahan.")
+    }
+
+    /// PERBAIKAN 10 Des 2026 — semua alert ReviewSheet lewat satu enum
+    /// (lihat komentar di activeAlert).
+    private enum ReviewAlert: Identifiable, Equatable {
+        case deleteConfirm
+        case openPhotosFallback
+        case deleteError(String)
+
+        var id: String {
+            switch self {
+            case .deleteConfirm: return "deleteConfirm"
+            case .openPhotosFallback: return "openPhotosFallback"
+            case .deleteError(let message): return "deleteError-\(message)"
+            }
         }
     }
 
@@ -165,7 +191,7 @@ struct ReviewSheet: View {
                 .frame(maxWidth: .infinity)
 
             HStack(spacing: .dsSpace3) {
-                Button(role: .destructive) { showDeleteConfirm = true } label: {
+                Button(role: .destructive) { activeAlert = .deleteConfirm } label: {
                     Label("Hapus", systemImage: "trash")
                         .frame(maxWidth: .infinity)
                 }
@@ -191,11 +217,11 @@ struct ReviewSheet: View {
 
     private func openInPhotos() {
         guard let url = URL(string: "photos-redirect://") else {
-            showOpenPhotosFallback = true
+            activeAlert = .openPhotosFallback
             return
         }
         UIApplication.shared.open(url) { opened in
-            if !opened { showOpenPhotosFallback = true }
+            if !opened { activeAlert = .openPhotosFallback }
         }
     }
 
@@ -211,7 +237,7 @@ struct ReviewSheet: View {
             } catch {
                 // Hapus dari Photos butuh akses penuh; dengan add-only
                 // saja penghapusan gagal — sampaikan, jangan diam-diam.
-                deleteError = error.localizedDescription
+                activeAlert = .deleteError(error.localizedDescription)
             }
             isDeleting = false
         }

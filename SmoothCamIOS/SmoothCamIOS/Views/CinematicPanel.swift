@@ -49,6 +49,9 @@ struct CinematicPanel: View {
                     Text("f/\(String(format: "%.1f", settings.apertureF))")
                         .font(.dsMono)
                         .foregroundStyle(Color.dsText)
+                        // PERBAIKAN 10 Des 2026: angka f-stop bergeser
+                        // halus saat slider diseret (bukan lompat).
+                        .contentTransition(.numericText())
                     Text(blurDescription)
                         .font(.dsCaption)
                         .foregroundStyle(Color.dsTextMuted)
@@ -72,6 +75,10 @@ struct CinematicPanel: View {
                     in: 0...1
                 )
                 .tint(Color.dsAccent)
+                // PERBAIKAN 10 Des 2026 (komponen 4): haptic ringan tiap
+                // 1/3 stop yang dilewati — apertureF berubah hanya saat
+                // snap ke stop terdekat, jadi tidak bergetar terus.
+                .sensoryFeedback(.selection, trigger: settings.apertureF)
                 .accessibilityLabel("Bukaan f \(String(format: "%.1f", settings.apertureF)), \(blurDescription)")
                 HStack {
                     Text("f/\(String(format: "%.1f", apertureRange.lowerBound)) · blur maks")
@@ -97,8 +104,13 @@ struct CinematicPanel: View {
                 }
                 .pickerStyle(.segmented)
                 .frame(width: 180)
+                // PERBAIKAN 10 Des 2026 (komponen 6, 19): haptic saat
+                // ganti mesin. Pill geser bawaan UISegmentedControl
+                // dipertahankan — animasi .dsSpring kustom tidak bisa
+                // disetel pada kontrol UIKit ini dari SwiftUI.
+                .sensoryFeedback(.selection, trigger: effectiveEngine)
             }
-            Text(isLite ? "Mode Lite: segmentasi resolusi lebih rendah." : "AI penuh: segmentasi resolusi penuh.")
+            Text(isLite ? "Mode Lite: segmentasi resolusi lebih rendah, bukaan dijepit f/1.8–f/8.0." : "AI penuh: segmentasi resolusi penuh.")
                 .font(.dsCaption)
                 .foregroundStyle(Color.dsTextMuted)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -107,7 +119,13 @@ struct CinematicPanel: View {
             HStack(spacing: .dsSpace3) {
                 Toggle("Face tracking", isOn: $settings.faceTracking)
                     .font(.dsFootnote)
+                    // PERBAIKAN 10 Des 2026: haptic eksplisit per toggle
+                    // (di samping haptic bawaan UISwitch).
+                    .sensoryFeedback(.selection, trigger: settings.faceTracking)
                 Button("Fokus tengah") {
+                    // PERBAIKAN 10 Des 2026: haptic ringan saat fokus
+                    // tengah (alternatif tap-to-focus, komponen 5).
+                    DSHaptics.light()
                     onCenterFocus?()
                 }
                 .font(.dsFootnote)
@@ -117,6 +135,7 @@ struct CinematicPanel: View {
             }
             Toggle("Efek 3-Strip (rolling-shutter)", isOn: $settings.mgcEffect)
                 .font(.dsFootnote)
+                .sensoryFeedback(.selection, trigger: settings.mgcEffect)
 
             // --- Denoise eksplisit (M3 — kriteria v5.1 "Fixed Over Denoise").
             // AVFoundation tidak punya API denoise perangkat; tuning lewat
@@ -124,6 +143,7 @@ struct CinematicPanel: View {
             // sharpness 0,6 jaga detail). Mati = tanpa denoise tambahan.
             Toggle("Denoise hemat detail", isOn: $settings.denoise.enabled)
                 .font(.dsFootnote)
+                .sensoryFeedback(.selection, trigger: settings.denoise.enabled)
             Text("Noise 0,02 · ketajaman 0,6 — penghalusan minimal, detail dijaga.")
                 .font(.dsCaption)
                 .foregroundStyle(Color.dsTextMuted)

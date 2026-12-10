@@ -36,6 +36,9 @@ struct FilterPicker: View {
             .padding(.vertical, .dsSpace2)
         }
         .frame(height: 120)
+        // PERBAIKAN 10 Des 2026 (komponen 17): haptic ringan saat ganti
+        // filter (satu tick per pilihan, bukan per render thumbnail).
+        .sensoryFeedback(.selection, trigger: selected)
         .onAppear(perform: renderThumbnails)
         .onReceive(
             Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
@@ -114,8 +117,13 @@ private struct FilterThumbnail: View {
                         isSelected ? Color.dsAccentOnDark : Color.dsTextOnDark
                     )
             }
+            // PERBAIKAN 10 Des 2026 (komponen 17): transisi cincin/label
+            // pakai .dsSpring; ring accent 2pt sudah sesuai spek (tidak
+            // diubah). Tidak ada state disabled — Natural selalu tersedia
+            // sebagai baseline; Lite hanya menambah badge "Lite".
+            .animation(.dsSpring, value: isSelected)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(DSPressButtonStyle())
         .accessibilityLabel(
             "\(filter.displayName) filter" + (isSelected ? ", terpilih" : "")
                 + (isSimplified ? ", versi sederhana Lite" : "")

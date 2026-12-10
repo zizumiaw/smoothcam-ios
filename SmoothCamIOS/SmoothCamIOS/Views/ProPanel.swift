@@ -100,6 +100,13 @@ struct ProPanel: View {
             }
             .padding(.dsSpace4)
         }
+        // PERBAIKAN 10 Des 2026 (komponen 16): haptic warning saat ada
+        // nilai yang dijepit ke batas sensor (clampedFields baru terisi).
+        .onChange(of: clampedFields) { _, newValue in
+            if !newValue.isEmpty {
+                DSHaptics.warning()
+            }
+        }
     }
 
     private var header: some View {
@@ -109,6 +116,10 @@ struct ProPanel: View {
                 .foregroundStyle(Color.dsText)
             Spacer()
             Button("Otomatis") {
+                // PERBAIKAN 10 Des 2026: haptic saat reset semua ke
+                // otomatis. Style .bordered dipertahankan (umpan balik
+                // tekan bawaan iOS) — tidak diganti DSPressButtonStyle.
+                DSHaptics.selection()
                 settings = ProSettings()
                 onReset?()
             }
@@ -152,11 +163,15 @@ private struct ProControlRow: View {
                 .tint(Color.dsAccent)
                 .accessibilityLabel("\(label) \(valueLabel)")
             Button(valueLabel) {
+                // PERBAIKAN 10 Des 2026: haptic ringan saat tap nilai →
+                // kembali ke otomatis (komponen 16).
+                DSHaptics.selection()
                 onAuto()
             }
             .font(.dsMonoSmall)
             .foregroundStyle(Color.dsText)
             .frame(width: 64, alignment: .trailing)
+            .buttonStyle(DSPressButtonStyle())
             .accessibilityLabel("\(label), \(valueLabel). Ketuk untuk kembali ke otomatis")
         }
         .frame(height: 44)

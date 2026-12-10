@@ -25,7 +25,17 @@ struct ProcessedPreviewView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> MTKView {
         let view = MTKView()
-        view.device = MTLCreateSystemDefaultDevice()
+        // PERBAIKAN 10 Des 2026 (layar hitam mode Cinematic): bila Metal
+        // tidak tersedia di perangkat ini, MTKView tidak akan pernah
+        // menggambar apa pun — laporkan segera supaya UI jatuh ke
+        // preview standar + toast, bukan membiarkan layar hitam diam.
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            processor.reportExternalFailure(
+                "Metal tidak tersedia di perangkat ini — memakai preview standar."
+            )
+            return view
+        }
+        view.device = device
         view.delegate = context.coordinator
         view.isPaused = true
         view.enableSetNeedsDisplay = true
@@ -44,6 +54,12 @@ struct ProcessedPreviewView: UIViewRepresentable {
                 view?.setNeedsDisplay()
             }
         }
+        // PERBAIKAN 10 Des 2026 (layar hitam mode Cinematic): mulai
+        // watchdog — bila tidak ada frame olahan masuk dalam beberapa
+        // detik (mis. videoDataOutput tidak pernah mengirim frame),
+        // processor melaporkan kegagalan supaya UI jatuh ke preview
+        // standar + toast, bukan layar hitam.
+        processor.noteProcessedPreviewStarted()
         return view
     }
 
@@ -91,6 +107,16 @@ struct ProcessedPreviewView: UIViewRepresentable {
             guard let image = processor.latestImage,
                   let drawable = view.currentDrawable,
                   let device = view.device else { return }
+            // PERBAIKAN 10 Des 2026 (layar hitam mode Cinematic): jangan
+            // menggambar gambar yang extent-nya tak berhingga/kosong —
+            // skala dari extent begitu jadi 0/NaN dan hasil rendernya
+            // hitam. Processor sudah memvalidasi sebelum menerbitkan,
+            // ini pengaman lapis kedua di sisi gambar. Lewati frame
+            // ini saja (drawable lama tetap tampil) daripada
+            // mem-presentasikan drawable hitam.
+            let imageSize = image.extent.size
+            guard imageSize.width.isFinite, imageSize.height.isFinite,
+                  imageSize.width > 0, imageSize.height > 0 else { return }
             if ciContext == nil {
                 ciContext = CIContext(mtlDevice: device)
                 commandQueue = device.makeCommandQueue()
@@ -102,11 +128,12 @@ struct ProcessedPreviewView: UIViewRepresentable {
             // Urutan transform: skala dulu, lalu translasi (concatenating
             // menerapkan kiri dulu) — jangan dibalik.
             let drawableSize = view.drawableSize
-            let imageSize = image.extent.size
+            guard drawableSize.width > 0, drawableSize.height > 0 else { return }
             let scale = max(
                 drawableSize.width / imageSize.width,
                 drawableSize.height / imageSize.height
             )
+            guard scale.isFinite, scale > 0 else { return }
             let scaledWidth = imageSize.width * scale
             let scaledHeight = imageSize.height * scale
             let translate = CGAffineTransform(

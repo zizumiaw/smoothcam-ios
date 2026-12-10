@@ -49,6 +49,9 @@ struct StabilizationPanel: View {
             }
             .padding(.dsSpace4)
         }
+        // PERBAIKAN 10 Des 2026 (komponen 7): haptic saat ganti mode
+        // stabilisasi (satu tick per pilihan).
+        .sensoryFeedback(.selection, trigger: mode)
     }
 
     private func isAvailable(_ option: StabilizationMode) -> Bool {
@@ -150,9 +153,15 @@ private struct StabilizationCard: View {
             }
             .foregroundStyle(isAvailable ? Color.dsText : Color.dsTextMuted)
             .opacity(isAvailable ? 1 : 0.6)
+            // PERBAIKAN 10 Des 2026 (komponen 7): transisi border/bg pakai
+            // .dsSpring; border accent 2pt + bg accent-soft + checkmark
+            // saat terpilih sudah sesuai spek (tidak diubah); kartu yang
+            // tidak tersedia tetap digelapkan + alasan di sub-label.
+            .animation(.dsSpring, value: isSelected)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(DSPressButtonStyle())
         .disabled(!isAvailable)
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
         .accessibilityLabel(
             "\(mode.displayName), \(isAvailable ? mode.subtitle : (unavailableReason ?? "tidak tersedia"))"
                 + (isSelected ? ", terpilih" : "")

@@ -56,8 +56,12 @@ struct ZoomWheel: View {
                     .animation(.dsFast, value: isDragging)
                 if hasUltrawide {
                     Button("0.5x") {
+                        // PERBAIKAN 10 Des 2026: haptic saat pindah ke
+                        // lensa ultrawide.
+                        DSHaptics.selection()
                         onUltrawideTap?()
                     }
+                    .buttonStyle(DSPressButtonStyle())
                     .font(.dsMonoSmall)
                     .foregroundStyle(Color.dsAccentOnDark)
                     .accessibilityLabel("Lensa ultrawide 0,5 kali")
@@ -65,6 +69,10 @@ struct ZoomWheel: View {
             }
         }
         .frame(width: diameter, height: diameter)
+        // Detent haptic ringan tiap 0.1x saat drag (lastHapticStep berubah
+        // tiap langkah 0.1x di onChanged di atas). Label faktor di tengah
+        // sudah membesar 1.15x selama drag (scaleEffect isDragging).
+        .sensoryFeedback(.impact(weight: .light), trigger: lastHapticStep)
         .gesture(
             DragGesture()
                 .onChanged { value in
@@ -80,9 +88,12 @@ struct ZoomWheel: View {
                     let newFactor = curve.mapDragToFactor(clamped, range: range)
                     let step = Int(newFactor * 10)
                     if step != lastHapticStep {
+                        // PERBAIKAN 10 Des 2026: detent tiap 0.1x lewat
+                        // .sensoryFeedback (pola codebase — lihat GlassViews
+                        // + ModeCarousel), bukan UIImpactFeedbackGenerator
+                        // manual; trigger-nya lastHapticStep pada modifier
+                        // di atas.
                         lastHapticStep = step
-                        let generator = UIImpactFeedbackGenerator(style: .light)
-                        generator.impactOccurred()
                     }
                     factor = newFactor
                     onChange?(newFactor)
@@ -94,6 +105,8 @@ struct ZoomWheel: View {
         .gesture(
             TapGesture(count: 2)
                 .onEnded {
+                    // PERBAIKAN 10 Des 2026: haptic saat reset ke 1.0x.
+                    DSHaptics.selection()
                     factor = 1.0
                     onChange?(1.0)
                 }

@@ -36,13 +36,31 @@ struct CameraView: View {
     @State private var stabilizationSettings = StabilizationSettings()
     @State private var proSettings = ProSettings()
     @State private var selectedFilter: FilterID = .natural
-    @State private var showPermissionSheet = false
-    @State private var showDiagnostics = false
-    @State private var showSettings = false
+    /// PERBAIKAN 10 Des 2026 — satu-satunya state presentasi sheet di
+    /// CameraView. Sebelumnya ada EMPAT `.sheet` terpisah di view yang sama
+    /// (izin, review, diagnostik, pengaturan) — SwiftUI hanya bisa
+    /// menampilkan satu sheet per view, jadi modifier-modifier itu berebut
+    /// slot presentasi dan sheet TERAKHIR (Pengaturan) yang tampil walau
+    /// pemicunya sheet lain (mis. reviewItem habis jepret) — plus pemicu
+    /// aslinya tetap aktif sehingga sheet muncul lagi tiap kali ditutup
+    /// ("settingan muncul terus"). Sekarang satu `.sheet(item:)` + enum:
+    /// yang tampil selalu sesuai pemicu, dan sekali ditutup tidak muncul
+    /// lagi sampai dibuka manual.
+    @State private var activeSheet: CameraSheet?
+    /// PERBAIKAN 10 Des 2026 — sheet penjelasan izin hanya ditampilkan
+    /// otomatis SEKALI per kemunculan CameraView. Sebelumnya
+    /// ensurePermissionsAndStart() mengeset showPermissionSheet = true di
+    /// setiap jalan `.task(id:)` selama kamera .notDetermined, jadi sheet
+    /// bisa muncul lagi setelah pengguna menekan "Nanti saja".
+    @State private var didShowPermissionSheet = false
     @State private var showStabilizationPanel = false
     @State private var isTransitioning = false
     @State private var now = Date()
     @State private var blink = false
+    /// Detik terakhir timer rekam yang diumumkan VoiceOver (komponen 1:
+    /// timer diumumkan tiap 10 detik, bukan tiap detik).
+    /// PERBAIKAN 10 Des 2026.
+    @State private var lastTimerAnnouncement = -1
 
     private var preferences: AppPreferences? { prefsList.first }
 
@@ -78,40 +96,49 @@ struct CameraView: View {
                 permissionPendingView
             }
         }
-        .sheet(isPresented: $showPermissionSheet) {
-            PermissionExplanationView(
-                permissions: permissions,
-                onRequest: {
-                    showPermissionSheet = false
-                    let box = WeakPermissions(service: permissions)
-                    Task { await box.service?.requestAll() }
-                },
-                onCancel: { showPermissionSheet = false }
-            )
-        }
-        .sheet(item: $engine.reviewItem, onDismiss: { engine.discardReviewTempFile() }) { item in
-            ReviewSheet(
-                item: item,
-                store: CaptureStore(context: modelContext),
-                onClose: { engine.reviewItem = nil }
-            )
-        }
-        .sheet(isPresented: $showDiagnostics) {
-            if let preferences {
-                DiagnosticsView(
-                    profile: profile,
-                    preferences: preferences,
-                    modelContext: modelContext
+        // PERBAIKAN 10 Des 2026 — SATU `.sheet(item:)` untuk keempat layar
+        // (dulu empat `.sheet` terpisah di view yang sama; slot presentasi
+        // direbut sheet terakhir = Pengaturan, sehingga "settingan muncul
+        // terus" tiap ada pemicu sheet lain). Isi dipilih dari enum, jadi
+        // yang tampil selalu sesuai pemicu.
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .permission:
+                PermissionExplanationView(
+                    permissions: permissions,
+                    onRequest: {
+                        activeSheet = nil
+                        let box = WeakPermissions(service: permissions)
+                        Task { await box.service?.requestAll() }
+                    },
+                    onCancel: { activeSheet = nil }
                 )
-            }
-        }
-        .sheet(isPresented: $showSettings) {
-            if let preferences {
-                SettingsView(
-                    profile: profile,
-                    preferences: preferences,
-                    modelContext: modelContext
+            case .review(let item):
+                ReviewSheet(
+                    item: item,
+                    store: CaptureStore(context: modelContext),
+                    onClose: { engine.reviewItem = nil }
                 )
+            case .diagnostics:
+                if let preferences {
+                    DiagnosticsView(
+                        profile: profile,
+                        preferences: preferences,
+                        modelContext: modelContext
+                    )
+                } else {
+                    sheetLoadingView("Memuat diagnostik…")
+                }
+            case .settings:
+                if let preferences {
+                    SettingsView(
+                        profile: profile,
+                        preferences: preferences,
+                        modelContext: modelContext
+                    )
+                } else {
+                    sheetLoadingView("Memuat pengaturan…")
+                }
             }
         }
         .onReceive(
@@ -137,13 +164,27 @@ struct CameraView: View {
         ) { date in
             now = date
             blink.toggle()
+            // PERBAIKAN 10 Des 2026 (komponen 1): umumkan timer rekam
+            // tiap 10 detik via VoiceOver.
+            if engine.isRecording, let start = engine.recordingStartedAt {
+                let elapsed = Int(date.timeIntervalSince(start))
+                if elapsed % 10 == 0, elapsed != lastTimerAnnouncement {
+                    lastTimerAnnouncement = elapsed
+                    UIAccessibility.post(
+                        notification: .announcement,
+                        argument: "Merekam, \(elapsed / 60) menit \(elapsed % 60) detik"
+                    )
+                }
+            }
         }
         .onChange(of: engine.toastMessage) { _, newValue in
             guard let message = newValue else { return }
             Task {
-                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                // PERBAIKAN 10 Des 2026 (komponen 22): toast auto-dismiss
+                // 5 detik (sebelumnya 4 detik).
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
                 // M4: hanya hapus bila toast-nya MASIH pesan yang sama —
-                // toast baru yang datang dalam 4 detik tidak boleh ikut
+                // toast baru yang datang dalam 5 detik tidak boleh ikut
                 // terhapus oleh timer toast lama.
                 if engine.toastMessage == message {
                     engine.toastMessage = nil
@@ -179,9 +220,104 @@ struct CameraView: View {
             }
             syncEngineSettings()
         }
+        .onChange(of: engine.reviewItem) { _, newValue in
+            // PERBAIKAN 10 Des 2026 — reviewItem (di-set engine tiap
+            // foto/video selesai disimpan) kini masuk antrean sheet tunggal,
+            // bukan `.sheet` sendiri yang berebut slot dengan sheet
+            // Pengaturan. Bila tidak ada sheet terbuka, tampilkan review;
+            // bila ada (mis. Pengaturan sedang dibuka), review menunggu
+            // sampai sheet itu ditutup (diambil di onChange activeSheet).
+            if let item = newValue {
+                if activeSheet == nil {
+                    activeSheet = .review(item)
+                }
+            } else if case .review = activeSheet {
+                // Review ditutup dari dalam ("Ambil ulang" / "Hapus") —
+                // tutup sheet-nya; berkas temp dibersihkan di bawah.
+                activeSheet = nil
+            }
+        }
+        .onChange(of: activeSheet) { oldValue, newValue in
+            // PERBAIKAN 10 Des 2026 — pengganti onDismiss sheet review lama:
+            // sheet review yang ditutup (geser ke bawah / tombol) harus
+            // membersihkan reviewItem + file temp video, kalau tidak
+            // reviewItem yang masih ter-set akan memunculkan sheet lagi.
+            guard newValue == nil, let old = oldValue else { return }
+            if case .review = old {
+                engine.discardReviewTempFile()
+            }
+            // Review yang tertunda saat sheet lain ditutup → tampilkan
+            // sekarang (ditunda satu tick supaya tidak presentasi di tengah
+            // animasi dismiss sheet sebelumnya).
+            if let item = engine.reviewItem {
+                Task { @MainActor in
+                    if activeSheet == nil {
+                        activeSheet = .review(item)
+                    }
+                }
+            }
+        }
         .onAppear {
             loadSettingsFromPreferences()
         }
+    }
+
+    // MARK: - Sheet tunggal (PERBAIKAN 10 Des 2026)
+
+    /// Satu-satunya sheet di CameraView — lihat komentar di activeSheet.
+    /// Satu modifier `.sheet(item:)` untuk keempat layar (izin, review,
+    /// diagnostik, pengaturan) supaya tidak ada lagi yang berebut slot
+    /// presentasi dan menampilkan sheet yang salah.
+    private enum CameraSheet: Identifiable, Equatable {
+        case permission
+        case review(ReviewItem)
+        case diagnostics
+        case settings
+
+        var id: String {
+            switch self {
+            case .permission: return "permission"
+            case .review(let item): return "review-\(item.id.uuidString)"
+            case .diagnostics: return "diagnostics"
+            case .settings: return "settings"
+            }
+        }
+
+        static func == (lhs: CameraSheet, rhs: CameraSheet) -> Bool {
+            switch (lhs, rhs) {
+            case (.permission, .permission),
+                 (.diagnostics, .diagnostics),
+                 (.settings, .settings):
+                return true
+            case (.review(let a), .review(let b)):
+                return a.id == b.id
+            default:
+                return false
+            }
+        }
+    }
+
+    /// Satu-satunya jalan membuka sheet (tombol manual + pemicu otomatis).
+    /// Membuka sheet izin lewat sini sekaligus menandai sudah ditampilkan,
+    /// supaya auto-show di ensurePermissionsAndStart() tidak mengulanginya.
+    private func openSheet(_ sheet: CameraSheet) {
+        if sheet == .permission {
+            didShowPermissionSheet = true
+        }
+        activeSheet = sheet
+    }
+
+    /// Isi darurat bila baris AppPreferences belum ada saat sheet dibuka
+    /// (sebelumnya: sheet kosong tanpa penjelasan).
+    private func sheetLoadingView(_ text: String) -> some View {
+        VStack(spacing: .dsSpace3) {
+            ProgressView()
+            Text(text)
+                .font(.dsBody)
+                .foregroundStyle(Color.dsTextMuted)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.dsBackground)
     }
 
     // MARK: - Sinkronisasi pengaturan → engine
@@ -259,12 +395,33 @@ struct CameraView: View {
         }
     }
 
+    /// PERBAIKAN 10 Des 2026 (lensa 0.5x): tap chip ultrawide juga
+    /// memakai transisi blur 250ms seperti ganti kamera — cermin
+    /// switchCameraWithTransition() di atas.
+    private func switchToUltrawideWithTransition() {
+        guard !engine.isRecording else { return }
+        isTransitioning = true
+        engine.switchToUltrawide()
+        Task {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            isTransitioning = false
+        }
+    }
+
     // MARK: Permission flow
 
     private func ensurePermissionsAndStart() async {
         permissions.refresh()
         if permissions.camera == .notDetermined {
-            showPermissionSheet = true
+            // PERBAIKAN 10 Des 2026 — tampilkan sheet penjelasan HANYA
+            // sekali secara otomatis. Sebelumnya tiap jalan `.task(id:)`
+            // mengeset showPermissionSheet = true selama kamera
+            // .notDetermined, jadi sheet bisa muncul lagi setelah pengguna
+            // menekan "Nanti saja". Jalur keluar tetap jelas: tombol
+            // "Minta izin kamera" di bawah membuka sheet ini manual.
+            if !didShowPermissionSheet {
+                openSheet(.permission)
+            }
             return
         }
         guard permissions.cameraGranted else { return }
@@ -295,7 +452,7 @@ struct CameraView: View {
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, .dsSpace5)
             Button("Minta izin kamera") {
-                showPermissionSheet = true
+                openSheet(.permission)
             }
             .buttonStyle(.borderedProminent)
             .tint(Color.dsAccent)
@@ -458,7 +615,7 @@ struct CameraView: View {
                 icon: nil, warning: false
             )
             Button {
-                showDiagnostics = true
+                openSheet(.diagnostics)
             } label: {
                 Image(systemName: "chart.bar.fill")
                     .font(.system(size: 16))
@@ -466,7 +623,7 @@ struct CameraView: View {
             .buttonStyle(GlassCircleButtonStyle(diameter: 36, clarity: glassClarity))
             .accessibilityLabel("Diagnostik dan laporan kemampuan kamera")
             Button {
-                showSettings = true
+                openSheet(.settings)
             } label: {
                 Image(systemName: "gearshape.fill")
                     .font(.system(size: 16))
@@ -609,7 +766,7 @@ struct CameraView: View {
                     range: engine.zoomRange,
                     hasUltrawide: profile.lenses.contains(where: { $0.type == .ultrawide }),
                     curve: preferences.map { SettingsStore.zoomCurve(of: $0) } ?? ZoomCurve(),
-                    onUltrawideTap: { engine.switchToUltrawide() },
+                    onUltrawideTap: { switchToUltrawideWithTransition() },
                     clarity: glassClarity
                 )
                 .disabled(engine.state != .ready)
@@ -741,6 +898,9 @@ struct CameraView: View {
                 }
             }
         }
+        // PERBAIKAN 10 Des 2026 (komponen 1): tekan 0.92 — helper
+        // DSShutterPressStyle sudah ditambahkan di GlassViews.swift.
+        .buttonStyle(DSShutterPressStyle())
         .disabled(engine.state != .ready || engine.captureInProgress)
         .accessibilityLabel(
             engine.mode.isVideoMode
@@ -755,13 +915,18 @@ struct CameraView: View {
     }
 
     private func shutterTapped() {
+        // PERBAIKAN 10 Des 2026 (komponen 1): medium saat jepret,
+        // heavy saat mulai/berhenti rekam.
         if engine.mode.isVideoMode {
             if engine.isRecording {
+                DSHaptics.heavy()
                 engine.stopRecording()
             } else {
+                DSHaptics.heavy()
                 engine.startRecording()
             }
         } else {
+            DSHaptics.medium()
             engine.capturePhoto()
         }
     }

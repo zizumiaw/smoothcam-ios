@@ -15,9 +15,16 @@ struct DiagnosticsView: View {
     let preferences: AppPreferences
     let modelContext: ModelContext
 
-    @State private var showShareSheet = false
     @State private var reportText: String = ""
-    @State private var showReportText = false
+    /// PERBAIKAN 10 Des 2026 (pola sama seperti CameraView): dua .sheet
+    /// terpisah (share + laporan) berebut satu slot presentasi — tombol
+    /// "Bagikan" di dalam sheet laporan bisa gagal memunculkan share
+    /// sheet. Satu .sheet(item:) + enum, isi dipilih dari enum.
+    private enum DiagnosticsSheet: Identifiable, Equatable {
+        case share, report
+        var id: Self { self }
+    }
+    @State private var activeSheet: DiagnosticsSheet?
     /// Mode yang sedang diatur di seksi per-mode (M3).
     @State private var perModeSelection: CameraMode = .photo
     @Environment(\.dismiss) private var dismiss
@@ -42,29 +49,30 @@ struct DiagnosticsView: View {
                     Button("Tutup") { dismiss() }
                 }
             }
-            .sheet(isPresented: $showShareSheet) {
-                ShareSheet(activityItems: [reportText]) {
-                    markSaved()
-                }
-            }
-            .sheet(isPresented: $showReportText) {
-                NavigationStack {
-                    ScrollView {
-                        Text(reportText)
-                            .font(.system(.body, design: .monospaced))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.dsSpace4)
+            .sheet(item: $activeSheet) { sheet in
+                switch sheet {
+                case .share:
+                    ShareSheet(activityItems: [reportText]) {
+                        markSaved()
                     }
-                    .navigationTitle("Laporan kemampuan")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("Tutup") { showReportText = false }
+                case .report:
+                    NavigationStack {
+                        ScrollView {
+                            Text(reportText)
+                                .font(.system(.body, design: .monospaced))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.dsSpace4)
                         }
-                        ToolbarItem(placement: .primaryAction) {
-                            Button("Bagikan") {
-                                showReportText = false
-                                showShareSheet = true
+                        .navigationTitle("Laporan kemampuan")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("Tutup") { activeSheet = nil }
+                            }
+                            ToolbarItem(placement: .primaryAction) {
+                                Button("Bagikan") {
+                                    activeSheet = .share
+                                }
                             }
                         }
                     }
@@ -246,12 +254,12 @@ struct DiagnosticsView: View {
             .background(Color.dsSurface, in: .rect(cornerRadius: .dsRadiusLG))
             HStack(spacing: .dsSpace3) {
                 Button("Lihat laporan") {
-                    showReportText = true
+                    activeSheet = .report
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(Color.dsAccent)
                 Button("Bagikan / simpan") {
-                    showShareSheet = true
+                    activeSheet = .share
                 }
                 .buttonStyle(.bordered)
                 .tint(Color.dsAccent)
