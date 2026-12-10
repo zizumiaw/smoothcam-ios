@@ -1061,16 +1061,6 @@ final class CaptureEngine: NSObject, ObservableObject {
         recordingStartedAt = nil
         isRecording = false
         recordingPipeline.finish { [weak self] url in
-            // PERBAIKAN KOMPILASI 10 Des 2026 (run #81 gagal Swift 6):
-            // CaptureEngine @MainActor — applyMirrorToConnection() tidak
-            // boleh dipanggil sinkron dari closure sessionQueue yang
-            // nonisolated. Lompati ke MainActor via Task (pola yang sama
-            // dipakai di 4 tempat lain file ini).
-            // PERBAIKAN KOMPILASI 10 Des 2026 (run #81 gagal Swift 6):
-            // CaptureEngine @MainActor — applyMirrorToConnection() tidak
-            // boleh dipanggil sinkron dari closure sessionQueue yang
-            // nonisolated. Lompati ke MainActor via Task (pola yang sama
-            // dipakai di 4 tempat lain file ini).
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.lastPipelineStats = self.recordingPipeline.stats
