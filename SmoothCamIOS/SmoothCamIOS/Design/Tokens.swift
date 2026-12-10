@@ -107,22 +107,36 @@ enum DSGlass {
     static let blurLite: CGFloat = 8
 
     /// Light glass panel over the viewfinder (dark text on light glass).
-    /// iOS 26: .glassEffect with a light tint. iOS 17–25: ultraThin material
-    /// fallback — no refraction, same tokens, same contrast.
+    /// iOS 26: .glassEffect with a light tint. iOS 17–25: DSFallbackGlass
+    /// (ultraThin material + kilau + highlight tepi + bayangan — lihat
+    /// GlassViews.swift). Di bawah kejernihan 0,25 panel jatuh ke surface
+    /// solid di SEMUA jalur (penegakan kontras, komponen 11; nilai yang
+    /// masuk sudah dijepit SettingsStore.clampedClarity ke 0,25–1).
+    /// PERBAIKAN 10 Des 2026: fallback lama hanya .ultraThinMaterial polos
+    /// — di iPhone user (iOS 17.5.1, tanpa .glassEffect) terlihat abu-abu
+    /// kusam, bukan kaca; plus bayangan lembut di kedua jalur supaya
+    /// panel terangkat dari preview video.
     @ViewBuilder
     static func panel<Content: View>(clarity: Double, @ViewBuilder content: () -> Content) -> some View {
-        #if swift(>=6.2)
-        if #available(iOS 26.0, *) {
+        if clarity < 0.25 {
             content()
-                .glassEffect(.regular.tint(.white.opacity(0.25 * clarity + 0.1)), in: .rect(cornerRadius: .dsRadiusLG))
+                .background(Color.dsSurface, in: .rect(cornerRadius: .dsRadiusLG))
+                .shadow(color: .black.opacity(0.2), radius: 12, x: 0, y: 6)
         } else {
+            #if swift(>=6.2)
+            if #available(iOS 26.0, *) {
+                content()
+                    .glassEffect(.regular.tint(.white.opacity(0.25 * clarity + 0.1)), in: .rect(cornerRadius: .dsRadiusLG))
+                    .shadow(color: .black.opacity(0.18), radius: 16, x: 0, y: 8)
+            } else {
+                content()
+                    .modifier(DSFallbackGlass(shape: .rect(cornerRadius: .dsRadiusLG), clarity: clarity))
+            }
+            #else
             content()
-                .background(.ultraThinMaterial, in: .rect(cornerRadius: .dsRadiusLG))
+                .modifier(DSFallbackGlass(shape: .rect(cornerRadius: .dsRadiusLG), clarity: clarity))
+            #endif
         }
-        #else
-        content()
-            .background(.ultraThinMaterial, in: .rect(cornerRadius: .dsRadiusLG))
-        #endif
     }
 }
 
