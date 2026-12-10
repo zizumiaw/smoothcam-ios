@@ -647,8 +647,15 @@ final class CaptureEngine: NSObject, ObservableObject {
             // startRunning() baru kembali setelah sesi berjalan — koneksi
             // sudah live, baru aman setel mirroring (lihat 9 Des 2026:
             // menyetel sebelum sesi jalan MELEMPAR NSException).
-            self?.applyMirrorToConnection()
-            DispatchQueue.main.async { self?.sessionIsRunning = true }
+            // PERBAIKAN KOMPILASI 10 Des 2026 (run #81 gagal Swift 6):
+            // CaptureEngine @MainActor — applyMirrorToConnection() tidak
+            // boleh dipanggil sinkron dari closure sessionQueue yang
+            // nonisolated. Lompati ke MainActor via Task (pola yang sama
+            // dipakai di 4 tempat lain file ini).
+            Task { @MainActor [weak self] in
+                                self?.applyMirrorToConnection()
+                            self?.sessionIsRunning = true
+            }
         }
     }
 
@@ -658,7 +665,11 @@ final class CaptureEngine: NSObject, ObservableObject {
         let box = sessionBox
         sessionQueue.async { [weak self] in
             box.session.stopRunning()
-            DispatchQueue.main.async { self?.sessionIsRunning = false }
+                        // Pola yang sama seperti startSession: lompat ke MainActor
+            // via Task, bukan DispatchQueue.main.async.
+            Task { @MainActor [weak self] in
+                self?.sessionIsRunning = false
+            }
         }
     }
 
@@ -1050,6 +1061,16 @@ final class CaptureEngine: NSObject, ObservableObject {
         recordingStartedAt = nil
         isRecording = false
         recordingPipeline.finish { [weak self] url in
+            // PERBAIKAN KOMPILASI 10 Des 2026 (run #81 gagal Swift 6):
+            // CaptureEngine @MainActor — applyMirrorToConnection() tidak
+            // boleh dipanggil sinkron dari closure sessionQueue yang
+            // nonisolated. Lompati ke MainActor via Task (pola yang sama
+            // dipakai di 4 tempat lain file ini).
+            // PERBAIKAN KOMPILASI 10 Des 2026 (run #81 gagal Swift 6):
+            // CaptureEngine @MainActor — applyMirrorToConnection() tidak
+            // boleh dipanggil sinkron dari closure sessionQueue yang
+            // nonisolated. Lompati ke MainActor via Task (pola yang sama
+            // dipakai di 4 tempat lain file ini).
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.lastPipelineStats = self.recordingPipeline.stats
