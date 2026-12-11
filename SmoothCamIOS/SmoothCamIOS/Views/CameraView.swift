@@ -84,89 +84,133 @@ struct CameraView: View {
     }
 
     var body: some View {
+        contentWithModeHandlers
+    }
+
+    private var contentWithStateHandlers: some View {
         contentWithObservers
-        .onChange(of: engine.toastMessage) { _, newValue in
-            guard let message = newValue else { return }
-            Task {
-                // PERBAIKAN 10 Des 2026 (komponen 22): toast auto-dismiss
-                // 5 detik (sebelumnya 4 detik).
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
-                // M4: hanya hapus bila toast-nya MASIH pesan yang sama —
-                // toast baru yang datang dalam 5 detik tidak boleh ikut
-                // terhapus oleh timer toast lama.
-                if engine.toastMessage == message {
-                    engine.toastMessage = nil
-                }
+            .onChange(of: engine.toastMessage) { _, newValue in handleToastMessage(newValue) }
+            .onChange(of: preferences?.histogramEnabled) { _, newValue in handleHistogramToggleChange(newValue) }
+            .onChange(of: preferences?.perModeTogglesJSON) { _, newValue in handlePerModeTogglesChange(newValue) }
+            .onChange(of: stabilization.isLevel) { _, newValue in handleLevelChange(newValue) }
+    }
+
+    private var contentWithModeHandlers: some View {
+        contentWithStateHandlers
+            .onChange(of: engine.mode) { _, newMode in handleModeChange(newMode) }
+            .onChange(of: engine.reviewItem) { _, newValue in handleReviewItemChange(newValue) }
+            .onChange(of: activeSheet) { oldValue, newValue in handleActiveSheetChange(old: oldValue, new: newValue) }
+            .onAppear(perform: loadSettingsFromPreferences)
+    }
+
+    // MARK: - Handler onChange/onReceive (PERBAIKAN 11 Des 2026, build #95)
+    //
+    // Isi closure onChange/onReceive dipindah ke fungsi bernama supaya tiap
+    // closure di body tinggal satu baris — type-checker Swift gagal di
+    // build #94/#95 karena closure kompleks di dalam rantai modifier, dan
+    // pemecahan body saja (build #94) belum cukup. Logika di bawah ini
+    // TIDAK berubah, hanya dipindah dari closure inline.
+    private func handleToastMessage(_ message: String?) {
+        guard let message else { return }
+        Task {
+            // PERBAIKAN 10 Des 2026 (komponen 22): toast auto-dismiss
+            // 5 detik (sebelumnya 4 detik).
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            // M4: hanya hapus bila toast-nya MASIH pesan yang sama —
+            // toast baru yang datang dalam 5 detik tidak boleh ikut
+            // terhapus oleh timer toast lama.
+            if engine.toastMessage == message {
+                engine.toastMessage = nil
             }
         }
-        .onChange(of: preferences?.histogramEnabled) { _, newValue in
-            // Toggle histogram GLOBAL berubah — terapkan nilai EFEKTIF
-            // untuk mode aktif (M3: override per-mode mengalahkan global).
-            // setHistogramEnabled mempertahankan perilaku M2 (rekonfigurasi
-            // ringan; ditunda + toast saat merekam).
-            if newValue != nil {
-                engine.setHistogramEnabled(effectiveHistogram)
-            }
+    }
+
+    private func handleHistogramToggleChange(_ newValue: Bool?) {
+        // Toggle histogram GLOBAL berubah — terapkan nilai EFEKTIF
+        // untuk mode aktif (M3: override per-mode mengalahkan global).
+        // setHistogramEnabled mempertahankan perilaku M2 (rekonfigurasi
+        // ringan; ditunda + toast saat merekam).
+        if newValue != nil {
+            engine.setHistogramEnabled(effectiveHistogram)
         }
-        .onChange(of: preferences?.perModeTogglesJSON) { _, newValue in
-            // Toggle per-mode berubah (dari DiagnosticsView) — terapkan
-            // histogram efektif untuk mode aktif (M3).
-            if newValue != nil {
-                engine.setHistogramEnabled(effectiveHistogram)
-            }
+    }
+
+    private func handlePerModeTogglesChange(_ newValue: Data?) {
+        // Toggle per-mode berubah (dari DiagnosticsView) — terapkan
+        // histogram efektif untuk mode aktif (M3).
+        if newValue != nil {
+            engine.setHistogramEnabled(effectiveHistogram)
         }
-        .onChange(of: stabilization.isLevel) { _, newValue in
-            // Haptic pendek saat leveler mencapai 0° (komponen 9).
-            if newValue {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            }
+    }
+
+    private func handleLevelChange(_ isLevel: Bool) {
+        // Haptic pendek saat leveler mencapai 0° (komponen 9).
+        if isLevel {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
         }
-        .onChange(of: engine.mode) { _, newMode in
-            // Mode baru: muat filter per-mode + sinkronkan engine.
-            if let preferences {
-                selectedFilter = SettingsStore.filter(for: newMode, in: preferences)
-            }
-            syncEngineSettings()
+    }
+
+    private func handleModeChange(_ newMode: CameraMode) {
+        // Mode baru: muat filter per-mode + sinkronkan engine.
+        if let preferences {
+            selectedFilter = SettingsStore.filter(for: newMode, in: preferences)
         }
-        .onChange(of: engine.reviewItem) { _, newValue in
-            // PERBAIKAN 10 Des 2026 — reviewItem (di-set engine tiap
-            // foto/video selesai disimpan) kini masuk antrean sheet tunggal,
-            // bukan `.sheet` sendiri yang berebut slot dengan sheet
-            // Pengaturan. Bila tidak ada sheet terbuka, tampilkan review;
-            // bila ada (mis. Pengaturan sedang dibuka), review menunggu
-            // sampai sheet itu ditutup (diambil di onChange activeSheet).
-            if let item = newValue {
+        syncEngineSettings()
+    }
+
+    private func handleReviewItemChange(_ item: ReviewItem?) {
+        // PERBAIKAN 10 Des 2026 — reviewItem (di-set engine tiap
+        // foto/video selesai disimpan) kini masuk antrean sheet tunggal,
+        // bukan `.sheet` sendiri yang berebut slot dengan sheet
+        // Pengaturan. Bila tidak ada sheet terbuka, tampilkan review;
+        // bila ada (mis. Pengaturan sedang dibuka), review menunggu
+        // sampai sheet itu ditutup (diambil di onChange activeSheet).
+        if let item {
+            if activeSheet == nil {
+                activeSheet = .review(item)
+            }
+        } else if case .review = activeSheet {
+            // Review ditutup dari dalam ("Ambil ulang" / "Hapus") —
+            // tutup sheet-nya; berkas temp dibersihkan di bawah.
+            activeSheet = nil
+        }
+    }
+
+    private func handleActiveSheetChange(old oldValue: CameraSheet?, new newValue: CameraSheet?) {
+        // PERBAIKAN 10 Des 2026 — pengganti onDismiss sheet review lama:
+        // sheet review yang ditutup (geser ke bawah / tombol) harus
+        // membersihkan reviewItem + file temp video, kalau tidak
+        // reviewItem yang masih ter-set akan memunculkan sheet lagi.
+        guard newValue == nil, let old = oldValue else { return }
+        if case .review = old {
+            engine.discardReviewTempFile()
+        }
+        // Review yang tertunda saat sheet lain ditutup → tampilkan
+        // sekarang (ditunda satu tick supaya tidak presentasi di tengah
+        // animasi dismiss sheet sebelumnya).
+        if let item = engine.reviewItem {
+            Task { @MainActor in
                 if activeSheet == nil {
                     activeSheet = .review(item)
                 }
-            } else if case .review = activeSheet {
-                // Review ditutup dari dalam ("Ambil ulang" / "Hapus") —
-                // tutup sheet-nya; berkas temp dibersihkan di bawah.
-                activeSheet = nil
             }
         }
-        .onChange(of: activeSheet) { oldValue, newValue in
-            // PERBAIKAN 10 Des 2026 — pengganti onDismiss sheet review lama:
-            // sheet review yang ditutup (geser ke bawah / tombol) harus
-            // membersihkan reviewItem + file temp video, kalau tidak
-            // reviewItem yang masih ter-set akan memunculkan sheet lagi.
-            guard newValue == nil, let old = oldValue else { return }
-            if case .review = old {
-                engine.discardReviewTempFile()
+    }
+
+    private func handleTimerTick(_ date: Date) {
+        now = date
+        blink.toggle()
+        // PERBAIKAN 10 Des 2026 (komponen 1): umumkan timer rekam
+        // tiap 10 detik via VoiceOver.
+        if engine.isRecording, let start = engine.recordingStartedAt {
+            let elapsed = Int(date.timeIntervalSince(start))
+            if elapsed % 10 == 0, elapsed != lastTimerAnnouncement {
+                lastTimerAnnouncement = elapsed
+                UIAccessibility.post(
+                    notification: .announcement,
+                    argument: "Merekam, \(elapsed / 60) menit \(elapsed % 60) detik"
+                )
             }
-            // Review yang tertunda saat sheet lain ditutup → tampilkan
-            // sekarang (ditunda satu tick supaya tidak presentasi di tengah
-            // animasi dismiss sheet sebelumnya).
-            if let item = engine.reviewItem {
-                Task { @MainActor in
-                    if activeSheet == nil {
-                        activeSheet = .review(item)
-                    }
-                }
-            }
-        }
-        .onAppear {
-            loadSettingsFromPreferences()
         }
     }
 
@@ -224,22 +268,7 @@ struct CameraView: View {
             }
             .onReceive(
                 Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
-            ) { date in
-                now = date
-                blink.toggle()
-                // PERBAIKAN 10 Des 2026 (komponen 1): umumkan timer rekam
-                // tiap 10 detik via VoiceOver.
-                if engine.isRecording, let start = engine.recordingStartedAt {
-                    let elapsed = Int(date.timeIntervalSince(start))
-                    if elapsed % 10 == 0, elapsed != lastTimerAnnouncement {
-                        lastTimerAnnouncement = elapsed
-                        UIAccessibility.post(
-                            notification: .announcement,
-                            argument: "Merekam, \(elapsed / 60) menit \(elapsed % 60) detik"
-                        )
-                    }
-                }
-            }
+            ) { handleTimerTick($0) }
     }
 
     /// Isi sheet tunggal CameraView (izin / review / diagnostik / pengaturan).
