@@ -98,7 +98,12 @@ struct CameraView: View {
     private var contentWithModeHandlers: some View {
         contentWithStateHandlers
             .onChange(of: engine.mode) { _, newMode in handleModeChange(newMode) }
-            .onChange(of: engine.reviewItem) { _, newValue in handleReviewItemChange(newValue) }
+            // PERBAIKAN 11 Des 2026 (build #96): ReviewItem tidak Equatable
+            // (berisi CaptureSession + UIImage) sehingga .onChange(of:)
+            // tidak bisa mengamati item-nya langsung — amati id-nya (UUID,
+            // Equatable) dan baca item terbaru dari engine di handler.
+            // Perilaku sama: id berubah tiap item baru / jadi nil.
+            .onChange(of: engine.reviewItem?.id) { _, _ in handleReviewItemChange(engine.reviewItem) }
             .onChange(of: activeSheet) { oldValue, newValue in handleActiveSheetChange(old: oldValue, new: newValue) }
             .onAppear(perform: loadSettingsFromPreferences)
     }
