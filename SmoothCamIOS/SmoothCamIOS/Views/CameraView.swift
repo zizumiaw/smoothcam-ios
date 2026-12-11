@@ -203,6 +203,11 @@ struct CameraView: View {
     }
 
     private func handleTimerTick(_ date: Date) {
+        // PERBAIKAN 11 Des 2026 (v6 "semua menu tidak bisa ditekan"):
+        // `now` (elapsed rekaman, formattedElapsed) dan `blink` (titik
+        // merah) hanya dipakai saat merekam — di luar rekaman timer 0,5
+        // dtk tidak boleh menginvalidasi seluruh CameraView 2x/dtk.
+        guard engine.isRecording else { return }
         now = date
         blink.toggle()
         // PERBAIKAN 10 Des 2026 (komponen 1): umumkan timer rekam
@@ -613,6 +618,14 @@ struct CameraView: View {
                         .foregroundStyle(Color.dsTextOnDark)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, .dsSpace5)
+                    // PERBAIKAN 11 Des 2026 (v6 "semua menu tidak bisa
+                    // ditekan"): state .error terminal tanpa retry —
+                    // tombol ini mengonfigurasi ulang kamera.
+                    Button("Coba lagi") {
+                        engine.retryConfiguration()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Color.dsAccent)
                 }
             }
         }
