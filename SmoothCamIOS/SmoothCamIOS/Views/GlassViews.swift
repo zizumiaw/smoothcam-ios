@@ -18,15 +18,20 @@ import UIKit
 // memakai pola yang sama tanpa mengulang generator UIKit. Di dalam
 // SwiftUI, prefer .sensoryFeedback(trigger:) bila memungkinkan; helper
 // ini untuk aksi imperatif (tap tombol nilai, clamp, fokus tengah).
+// PERBAIKAN 11 Des 2026 (build #92 gagal kompilasi, exit 65):
+// UIFeedbackGenerator terisolasi @MainActor di Swift 6, sementara helper
+// ini dipanggil dari mana saja (termasuk konteks nonisolated). Hop via
+// Task { @MainActor } — haptic sifatnya fire-and-forget, jeda hop tidak
+// terasa. Pola yang sama dengan CaptureEngine (Task @MainActor).
 enum DSHaptics {
     /// Ketuk ringan — ganti pilihan / tap tombol nilai.
-    static func selection() { UISelectionFeedbackGenerator().selectionChanged() }
-    static func light() { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
-    static func medium() { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
-    static func heavy() { UIImpactFeedbackGenerator(style: .heavy).impactOccurred() }
-    static func success() { UINotificationFeedbackGenerator().notificationOccurred(.success) }
-    static func warning() { UINotificationFeedbackGenerator().notificationOccurred(.warning) }
-    static func error() { UINotificationFeedbackGenerator().notificationOccurred(.error) }
+    static func selection() { Task { @MainActor in UISelectionFeedbackGenerator().selectionChanged() } }
+    static func light() { Task { @MainActor in UIImpactFeedbackGenerator(style: .light).impactOccurred() } }
+    static func medium() { Task { @MainActor in UIImpactFeedbackGenerator(style: .medium).impactOccurred() } }
+    static func heavy() { Task { @MainActor in UIImpactFeedbackGenerator(style: .heavy).impactOccurred() } }
+    static func success() { Task { @MainActor in UINotificationFeedbackGenerator().notificationOccurred(.success) } }
+    static func warning() { Task { @MainActor in UINotificationFeedbackGenerator().notificationOccurred(.warning) } }
+    static func error() { Task { @MainActor in UINotificationFeedbackGenerator().notificationOccurred(.error) } }
 }
 
 // MARK: - Press state (komponen 11: scale 0.96 saat ditekan, 120 ms)
@@ -104,7 +109,11 @@ struct DSFallbackGlass<S: Shape>: ViewModifier {
                     )
                 }
                 .overlay {
-                    shape.strokeBorder(.white.opacity(0.35), lineWidth: 0.75)
+                    // PERBAIKAN 11 Des 2026 (build #92): strokeBorder hanya
+                    // ada di InsettableShape, sedangkan DSFallbackGlass
+                    // generik S: Shape — pakai stroke (garis 0,75pt,
+                    // selisih visual dengan strokeBorder diabaikan).
+                    shape.stroke(.white.opacity(0.35), lineWidth: 0.75)
                 }
                 .shadow(color: .black.opacity(0.28), radius: shadowRadius, x: 0, y: 6)
         }
