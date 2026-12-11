@@ -669,6 +669,17 @@ final class CaptureEngine: NSObject, ObservableObject {
 
     // MARK: Session lifecycle (session queue — M2 menutup catatan M1)
 
+    /// PERBAIKAN 11 Des 2026 (v6 "semua menu tidak bisa ditekan"):
+    /// konfigurasi ulang setelah state `.error`. Sekali `.error`,
+    /// tidak ada pemanggil yang mengembalikan state ke `.ready`
+    /// (ensurePermissionsAndStart hanya mengonfigurasi bila `.idle`) —
+    /// tombol "Coba lagi" di overlay error memanggil ini.
+    func retryConfiguration() {
+        guard state == .error else { return }
+        configureSession(mode: mode, lens: currentLens)
+        startSession()
+    }
+
     func startSession() {
         guard !session.isRunning, state == .ready else { return }
         let box = sessionBox

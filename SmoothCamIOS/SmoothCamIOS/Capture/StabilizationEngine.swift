@@ -192,9 +192,16 @@ final class StabilizationEngine: ObservableObject {
         // --- Deadband level.
         let rollDeadbanded = abs(filteredRoll) < Self.levelDeadbandDegrees ? 0 : filteredRoll
         let pitchDeadbanded = abs(filteredPitch) < Self.levelDeadbandDegrees ? 0 : filteredPitch
-        rollDegrees = rollDeadbanded
-        pitchDegrees = pitchDeadbanded
-        isLevel = rollDeadbanded == 0 && pitchDeadbanded == 0
+        // PERBAIKAN 11 Des 2026 (v6 "semua menu tidak bisa ditekan"):
+        // @Published memancarkan objectWillChange di SETIAP assignment,
+        // walau nilainya sama — gyro 100 Hz berarti seluruh body
+        // CameraView (yang meng-observe engine ini) dievaluasi ulang
+        // ~100x/dtk dan tap kelaparan di main thread. Hanya publikasi
+        // bila berubah ≥0,1° (ambang yang sama dengan rotationHandler).
+        if abs(rollDeadbanded - rollDegrees) >= 0.1 { rollDegrees = rollDeadbanded }
+        if abs(pitchDeadbanded - pitchDegrees) >= 0.1 { pitchDegrees = pitchDeadbanded }
+        let level = rollDeadbanded == 0 && pitchDeadbanded == 0
+        if level != isLevel { isLevel = level }
 
         // --- Rotasi horizon (lawan arah miring, dijepit per mode).
         var rotation = -rollDeadbanded
@@ -208,7 +215,10 @@ final class StabilizationEngine: ObservableObject {
         case .horizon360:
             rotation = Self.wrapDegrees(rotation)
         }
-        horizonRotationDegrees = rotation
+        // PERBAIKAN 11 Des 2026 (v6 "semua menu tidak bisa ditekan"):
+        // sama seperti roll/pitch di atas — jangan publikasi tiap sampel
+        // gyro bila sudutnya tidak berubah ≥0,1°.
+        if abs(rotation - horizonRotationDegrees) >= 0.1 { horizonRotationDegrees = rotation }
 
         // Panggil handler hanya bila berubah cukup besar (hemat panggilan
         // videoRotationAngle: ambang 0,1°).

@@ -56,6 +56,16 @@ final class BokehEngine: NSObject, ObservableObject {
     /// TIDAK boleh menghapus faceRects selama flag ini nyala (M3).
     private var preserveFacesAcrossLensSwitch = false
 
+    /// Cache nilai terakhir yang dipublikasi ke MainActor (PERBAIKAN 11 Des
+    /// 2026, v6 "semua menu tidak bisa ditekan"): process() jalan di
+    /// antrean serial processor (bukan MainActor), jadi cache ini hanya
+    /// dibaca/ditulis dari antrean itu — dipakai untuk meng-gate hop
+    /// MainActor supaya @Published tidak dipublikasi tiap frame dan
+    /// menginvalidasi seluruh CameraView 30–60x/dtk.
+    private var lastPublishedFPS: Double = 0
+    private var lastPublishedError: String?
+    private var lastPublishedFaceRects: [CGRect] = []
+
     // MARK: - Tuning adaptif (angka awal — WAJIB divalidasi di perangkat)
 
     /// Target fps pemrosesan bokeh. Di bawah ini → turun resolusi.
@@ -282,6 +292,11 @@ final class BokehEngine: NSObject, ObservableObject {
                 height: box.height
             )
         }
+        // PERBAIKAN 11 Des 2026 (v6 "semua menu tidak bisa ditekan"):
+        // detectFaces jalan tiap 150 ms — hanya hop ke MainActor bila
+        // kotak wajahnya benar-benar berubah (termasuk kosong → ada).
+        guard rects != lastPublishedFaceRects else { return }
+        lastPublishedFaceRects = rects
         let box = WeakBokeh(engine: self)
         Task { @MainActor in
             box.engine?.faceRects = rects
@@ -350,6 +365,7 @@ final class BokehEngine: NSObject, ObservableObject {
     // MARK: - Publikasi ke MainActor
 
     private func publish(width: Int, degraded: Bool, fps: Double) {
+        lastPublishedFPS = fps
         let box = WeakBokeh(engine: self)
         Task { @MainActor in
             box.engine?.segmentationWidth = width
@@ -359,6 +375,12 @@ final class BokehEngine: NSObject, ObservableObject {
     }
 
     private func publishFPS(_ fps: Double) {
+        // PERBAIKAN 11 Des 2026 (v6 "semua menu tidak bisa ditekan"):
+        // dipanggil tiap frame — hanya hop ke MainActor bila fps berubah
+        // ≥0,5 (panel Cinematic menampilkan 1 desimal, jadi selisih ini
+        // tidak terlihat).
+        guard abs(fps - lastPublishedFPS) >= 0.5 else { return }
+        lastPublishedFPS = fps
         let box = WeakBokeh(engine: self)
         Task { @MainActor in
             box.engine?.measuredFPS = fps
@@ -366,6 +388,11 @@ final class BokehEngine: NSObject, ObservableObject {
     }
 
     private func publishError(_ message: String?) {
+        // PERBAIKAN 11 Des 2026 (v6 "semua menu tidak bisa ditekan"):
+        // process() memanggil publishError(nil) tiap frame sukses —
+        // hanya hop bila pesannya benar-benar berubah.
+        guard message != lastPublishedError else { return }
+        lastPublishedError = message
         let box = WeakBokeh(engine: self)
         Task { @MainActor in
             box.engine?.lastError = message
