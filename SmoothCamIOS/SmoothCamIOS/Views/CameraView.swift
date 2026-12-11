@@ -84,99 +84,7 @@ struct CameraView: View {
     }
 
     var body: some View {
-        Group {
-            switch permissions.camera {
-            case .authorized:
-                viewfinder
-            case .denied, .restricted:
-                PermissionDeniedView(permissions: permissions)
-            case .notDetermined:
-                permissionPendingView
-            @unknown default:
-                permissionPendingView
-            }
-        }
-        // PERBAIKAN 10 Des 2026 — SATU `.sheet(item:)` untuk keempat layar
-        // (dulu empat `.sheet` terpisah di view yang sama; slot presentasi
-        // direbut sheet terakhir = Pengaturan, sehingga "settingan muncul
-        // terus" tiap ada pemicu sheet lain). Isi dipilih dari enum, jadi
-        // yang tampil selalu sesuai pemicu.
-        .sheet(item: $activeSheet) { sheet in
-            switch sheet {
-            case .permission:
-                PermissionExplanationView(
-                    permissions: permissions,
-                    onRequest: {
-                        activeSheet = nil
-                        let box = WeakPermissions(service: permissions)
-                        Task { await box.service?.requestAll() }
-                    },
-                    onCancel: { activeSheet = nil }
-                )
-            case .review(let item):
-                ReviewSheet(
-                    item: item,
-                    store: CaptureStore(context: modelContext),
-                    onClose: { engine.reviewItem = nil }
-                )
-            case .diagnostics:
-                if let preferences {
-                    DiagnosticsView(
-                        profile: profile,
-                        preferences: preferences,
-                        modelContext: modelContext
-                    )
-                } else {
-                    sheetLoadingView("Memuat diagnostik…")
-                }
-            case .settings:
-                if let preferences {
-                    SettingsView(
-                        profile: profile,
-                        preferences: preferences,
-                        modelContext: modelContext
-                    )
-                } else {
-                    sheetLoadingView("Memuat pengaturan…")
-                }
-            }
-        }
-        .onReceive(
-            NotificationCenter.default.publisher(
-                for: UIApplication.willEnterForegroundNotification
-            )
-        ) { _ in
-            permissions.refresh()
-        }
-        .onReceive(
-            NotificationCenter.default.publisher(
-                for: ProcessInfo.thermalStateDidChangeNotification
-            )
-        ) { _ in
-            // Suhu berubah (M4) — engine menurunkan/memulihkan kualitas.
-            engine.applyThermalState(ProcessInfo.processInfo.thermalState)
-        }
-        .task(id: permissions.camera) {
-            await ensurePermissionsAndStart()
-        }
-        .onReceive(
-            Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
-        ) { date in
-            now = date
-            blink.toggle()
-            // PERBAIKAN 10 Des 2026 (komponen 1): umumkan timer rekam
-            // tiap 10 detik via VoiceOver.
-            if engine.isRecording, let start = engine.recordingStartedAt {
-                let elapsed = Int(date.timeIntervalSince(start))
-                if elapsed % 10 == 0, elapsed != lastTimerAnnouncement {
-                    lastTimerAnnouncement = elapsed
-                    UIAccessibility.post(
-                        notification: .announcement,
-                        argument: "Merekam, \(elapsed / 60) menit \(elapsed % 60) detik"
-                    )
-                }
-            }
-        }
+        contentWithObservers
         .onChange(of: engine.toastMessage) { _, newValue in
             guard let message = newValue else { return }
             Task {
@@ -259,6 +167,121 @@ struct CameraView: View {
         }
         .onAppear {
             loadSettingsFromPreferences()
+        }
+    }
+
+    // MARK: - Pemecahan body (PERBAIKAN 11 Des 2026, build #94)
+    //
+    // Type-checker Swift tidak sanggup memeriksa `body` sebagai satu
+    // ekspresi raksasa ("unable to type-check this expression in
+    // reasonable time") — body dipecah jadi sub-view supaya tiap ekspresi
+    // cukup kecil. Perilaku TIDAK berubah: urutan modifier sama persis
+    // dengan body sebelum pemecahan.
+    private var cameraContent: some View {
+        Group {
+            switch permissions.camera {
+            case .authorized:
+                viewfinder
+            case .denied, .restricted:
+                PermissionDeniedView(permissions: permissions)
+            case .notDetermined:
+                permissionPendingView
+            @unknown default:
+                permissionPendingView
+            }
+        }
+    }
+
+    private var contentWithSheet: some View {
+        cameraContent
+            // PERBAIKAN 10 Des 2026 — SATU `.sheet(item:)` untuk keempat layar
+            // (dulu empat `.sheet` terpisah di view yang sama; slot presentasi
+            // direbut sheet terakhir = Pengaturan, sehingga "settingan muncul
+            // terus" tiap ada pemicu sheet lain). Isi dipilih dari enum, jadi
+            // yang tampil selalu sesuai pemicu.
+            .sheet(item: $activeSheet) { sheetContent($0) }
+    }
+
+    private var contentWithObservers: some View {
+        contentWithSheet
+            .onReceive(
+                NotificationCenter.default.publisher(
+                    for: UIApplication.willEnterForegroundNotification
+                )
+            ) { _ in
+                permissions.refresh()
+            }
+            .onReceive(
+                NotificationCenter.default.publisher(
+                    for: ProcessInfo.thermalStateDidChangeNotification
+                )
+            ) { _ in
+                // Suhu berubah (M4) — engine menurunkan/memulihkan kualitas.
+                engine.applyThermalState(ProcessInfo.processInfo.thermalState)
+            }
+            .task(id: permissions.camera) {
+                await ensurePermissionsAndStart()
+            }
+            .onReceive(
+                Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
+            ) { date in
+                now = date
+                blink.toggle()
+                // PERBAIKAN 10 Des 2026 (komponen 1): umumkan timer rekam
+                // tiap 10 detik via VoiceOver.
+                if engine.isRecording, let start = engine.recordingStartedAt {
+                    let elapsed = Int(date.timeIntervalSince(start))
+                    if elapsed % 10 == 0, elapsed != lastTimerAnnouncement {
+                        lastTimerAnnouncement = elapsed
+                        UIAccessibility.post(
+                            notification: .announcement,
+                            argument: "Merekam, \(elapsed / 60) menit \(elapsed % 60) detik"
+                        )
+                    }
+                }
+            }
+    }
+
+    /// Isi sheet tunggal CameraView (izin / review / diagnostik / pengaturan).
+    @ViewBuilder
+    private func sheetContent(_ sheet: CameraSheet) -> some View {
+        switch sheet {
+        case .permission:
+            PermissionExplanationView(
+                permissions: permissions,
+                onRequest: {
+                    activeSheet = nil
+                    let box = WeakPermissions(service: permissions)
+                    Task { await box.service?.requestAll() }
+                },
+                onCancel: { activeSheet = nil }
+            )
+        case .review(let item):
+            ReviewSheet(
+                item: item,
+                store: CaptureStore(context: modelContext),
+                onClose: { engine.reviewItem = nil }
+            )
+        case .diagnostics:
+            if let preferences {
+                DiagnosticsView(
+                    profile: profile,
+                    preferences: preferences,
+                    modelContext: modelContext
+                )
+            } else {
+                sheetLoadingView("Memuat diagnostik…")
+            }
+        case .settings:
+            if let preferences {
+                SettingsView(
+                    profile: profile,
+                    preferences: preferences,
+                    modelContext: modelContext
+                )
+            } else {
+                sheetLoadingView("Memuat pengaturan…")
+            }
         }
     }
 
