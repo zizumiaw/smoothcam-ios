@@ -675,7 +675,10 @@ final class CaptureEngine: NSObject, ObservableObject {
     /// (ensurePermissionsAndStart hanya mengonfigurasi bila `.idle`) —
     /// tombol "Coba lagi" di overlay error memanggil ini.
     func retryConfiguration() {
-        guard state == .error else { return }
+        // `case .error` — `.error` tanpa nilai asosiasi ambigu bagi
+        // type-checker (error build #105: teresolusi ke
+        // UnicodeDecodingResult.error), jadi pakai pattern matching.
+        guard case .error = state else { return }
         configureSession(mode: mode, lens: currentLens)
         startSession()
     }
