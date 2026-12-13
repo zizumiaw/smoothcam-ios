@@ -1,7 +1,7 @@
 // CameraView.swift — S02 camera viewfinder (F01–F09).
 //
 // M2: carousel 8 mode (S03) + panel per mode (Cinematic S04 / Pro S05 /
-// Filter S06 / Stabilisasi S07) + roda zoom (S08) + overlay grid/leveler/
+// Filter S06 / Stabilisasi S07) + slider zoom (S08) + overlay grid/leveler/
 // histogram (S09) + Mirror & ganti kamera + Liquid Glass di semua kontrol
 // + transisi blur antar mode/kamera (komponen 23).
 // M1: preview live + jepret foto + rekam video + switch mode Photo/Video
@@ -189,6 +189,14 @@ struct CameraView: View {
         guard newValue == nil, let old = oldValue else { return }
         if case .review = old {
             engine.discardReviewTempFile()
+        }
+        // PERBAIKAN 13 Des 2026 (menu kurva zoom): Pengaturan yang baru
+        // ditutup bisa mengubah kurva/kecepatan zoom — sinkronkan ke
+        // engine sekarang juga. Slider membaca kurva langsung dari
+        // preferensi, tapi ramp ZoomController hanya diperbarui lewat
+        // syncEngineSettings().
+        if case .settings = old {
+            syncEngineSettings()
         }
         // Review yang tertunda saat sheet lain ditutup → tampilkan
         // sekarang (ditunda satu tick supaya tidak presentasi di tengah
@@ -461,7 +469,15 @@ struct CameraView: View {
     /// memakai transisi blur 250ms seperti ganti kamera — cermin
     /// switchCameraWithTransition() di atas.
     private func switchToUltrawideWithTransition() {
-        guard !engine.isRecording else { return }
+        // PERBAIKAN 13 Des 2026 (slider zoom): saat merekam, tap detent
+        // 0.5x tidak boleh diam — teruskan ke engine supaya toast-nya
+        // keluar (kamera fisik tidak bisa ganti lensa di tengah
+        // rekaman; jalur virtual ramp mulus tetap jalan). Tanpa
+        // transisi blur karena tidak ada rekonfigurasi yang ditutupi.
+        if engine.isRecording {
+            engine.switchToUltrawide()
+            return
+        }
         isTransitioning = true
         engine.switchToUltrawide()
         Task {
@@ -834,8 +850,9 @@ struct CameraView: View {
     // MARK: - Kontrol bawah
 
     /// True bila ada panel konteks yang memakan ruang vertikal. Dipakai
-    /// untuk mengecilkan roda zoom/shutter hanya selama panel tampil;
-    /// tampilan Foto/Video tanpa panel tetap seperti v8.
+    /// untuk mengecilkan shutter hanya selama panel tampil. (Slider
+    /// zoom pengganti roda tingginya tetap 82 pt di semua keadaan —
+    /// lebih pendek dari roda 92/120 pt, jadi tidak perlu dikecilkan.)
     private var hasModePanel: Bool {
         showStabilizationPanel || engine.mode == .cinematic
             || engine.mode == .pro || engine.mode == .filter
@@ -844,23 +861,24 @@ struct CameraView: View {
     private var bottomControls: some View {
         VStack(spacing: .dsSpace3) {
             modePanel
-            HStack {
-                Spacer()
-                ZoomWheel(
-                    factor: Binding(
-                        get: { engine.zoomFactor },
-                        set: { engine.setZoomFactor($0) }
-                    ),
-                    range: engine.zoomRange,
-                    hasUltrawide: profile.lenses.contains(where: { $0.type == .ultrawide }),
-                    curve: preferences.map { SettingsStore.zoomCurve(of: $0) } ?? ZoomCurve(),
-                    onUltrawideTap: { switchToUltrawideWithTransition() },
-                    clarity: glassClarity,
-                    diameter: hasModePanel ? 92 : 120
-                )
-                .disabled(engine.state != .ready)
-            }
-            .padding(.trailing, .dsSpace4)
+            // PERBAIKAN 13 Des 2026 (instruksi xel): roda zoom diganti
+            // slider horizontal selebar kontrol bawah. Tingginya 82 pt
+            // (roda lama 92 pt saat panel tampil / 120 pt tanpa panel),
+            // jadi tumpukan bawah makin pendek dan shutter + carousel
+            // tetap selalu terlihat (aturan layout v9).
+            ZoomSlider(
+                factor: Binding(
+                    get: { engine.zoomFactor },
+                    set: { engine.setZoomFactor($0) }
+                ),
+                range: engine.zoomRange,
+                hasUltrawide: profile.lenses.contains(where: { $0.type == .ultrawide }),
+                curve: preferences.map { SettingsStore.zoomCurve(of: $0) } ?? ZoomCurve(),
+                onUltrawideTap: { switchToUltrawideWithTransition() },
+                clarity: glassClarity
+            )
+            .disabled(engine.state != .ready)
+            .padding(.horizontal, .dsSpace4)
             ModeCarousel(
                 selected: Binding(
                     get: { engine.mode },
@@ -879,7 +897,7 @@ struct CameraView: View {
         }
     }
 
-    /// Panel konteks per mode (di atas roda zoom). Panel besar adalah
+    /// Panel konteks per mode (di atas slider zoom). Panel besar adalah
     /// satu-satunya bagian kontrol bawah yang boleh menyusut: bila ruang
     /// sisa tidak cukup, isinya scroll internal dan shutter/carousel
     /// tetap di layar. FilterPicker dikecualikan karena tingginya tetap

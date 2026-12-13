@@ -8,6 +8,7 @@
 //   Kontras) + simpan tampilan saat ini + terapkan + hapus preset pengguna
 // - Toggle Mirror (hanya berlaku kamera depan — di viewfinder tombolnya
 //   disembunyikan saat kamera belakang aktif)
+// - Kurva zoom slider (Linear/Halus/Eksponensial) + kecepatan ramp zoom
 // - Override mesin AI/Lite (Auto / AI penuh / Lite)
 // - Tautan komunitas Telegram (M4): link keluar saja, bukan clone komunitas
 // - Info tier perangkat dari audit S01.
@@ -35,6 +36,8 @@ struct SettingsView: View {
 
     @State private var customAccent = Color(hex: 0x0A4FD6)
     @State private var newPresetName = ""
+    /// Kurva zoom aktif (dimuat dari AppPreferences.zoomCurveJSON).
+    @State private var zoomCurve = ZoomCurve()
 
     var body: some View {
         NavigationStack {
@@ -44,6 +47,7 @@ struct SettingsView: View {
                     presetSection
                     claritySection
                     mirrorSection
+                    zoomSection
                     engineSection
                     communitySection
                     deviceSection
@@ -61,6 +65,7 @@ struct SettingsView: View {
         }
         .onAppear {
             customAccent = Color(hex: hexValue(preferences.accentColorHex))
+            zoomCurve = SettingsStore.zoomCurve(of: preferences)
         }
     }
 
@@ -251,6 +256,134 @@ struct SettingsView: View {
                 )
             )
         }
+    }
+
+    // MARK: - Kurva zoom (S08)
+
+    /// PERBAIKAN 13 Des 2026 (instruksi xel "tambahkan menu setting
+    /// kurva zoom out"): kurva pemetaan posisi slider zoom → faktor
+    /// zoom + kecepatan ramp. Persistensi memakai pola yang sudah ada
+    /// (AppPreferences.zoomCurveJSON via SettingsStore) — tidak ada
+    /// mekanisme baru. CameraView menyinkronkan ulang ke engine saat
+    /// sheet Pengaturan ditutup.
+    private var zoomSection: some View {
+        VStack(alignment: .leading, spacing: .dsSpace3) {
+            Text("Zoom")
+                .font(.dsTitle3)
+                .foregroundStyle(Color.dsText)
+            Text("Kurva zoom")
+                .font(.dsBody)
+                .foregroundStyle(Color.dsText)
+            Picker("Kurva zoom", selection: Binding(
+                get: { zoomCurve.type },
+                set: {
+                    zoomCurve.type = $0
+                    saveZoomCurve()
+                }
+            )) {
+                Text("Linear").tag(ZoomCurve.CurveType.linear)
+                Text("Halus").tag(ZoomCurve.CurveType.smooth)
+                Text("Eksponensial").tag(ZoomCurve.CurveType.exponential)
+            }
+            .pickerStyle(.segmented)
+            zoomCurvePreview
+            Text(zoomCurveDescription)
+                .font(.dsCaption)
+                .foregroundStyle(Color.dsTextMuted)
+            HStack {
+                Text("Kecepatan zoom")
+                    .font(.dsBody)
+                    .foregroundStyle(Color.dsText)
+                Spacer()
+                Text(zoomDurationLabel)
+                    .font(.dsMono)
+                    .foregroundStyle(Color.dsText)
+            }
+            Slider(
+                value: Binding(
+                    get: { zoomCurve.durationSeconds },
+                    set: {
+                        zoomCurve.durationSeconds = $0
+                        saveZoomCurve()
+                    }
+                ),
+                in: 0.1...1.0,
+                step: 0.05
+            )
+            .tint(Color.dsAccent)
+            .accessibilityLabel("Kecepatan zoom, durasi ramp \(zoomDurationLabel)")
+            HStack {
+                Text("Cepat")
+                    .font(.dsCaption)
+                    .foregroundStyle(Color.dsTextMuted)
+                Spacer()
+                Text("Lambat")
+                    .font(.dsCaption)
+                    .foregroundStyle(Color.dsTextMuted)
+            }
+            Text("Durasi ramp untuk perubahan zoom penuh. Makin kecil, zoom makin cepat mengikuti slider dan tap detent 0.5x/1x/2x/5x.")
+                .font(.dsCaption)
+                .foregroundStyle(Color.dsTextMuted)
+        }
+    }
+
+    private var zoomCurveDescription: String {
+        switch zoomCurve.type {
+        case .linear:
+            return "Faktor zoom sebanding dengan posisi slider. Di zoom tinggi satu geseran terasa jauh lebih besar."
+        case .smooth:
+            return "Presisi halus di zoom rendah, makin cepat di zoom tinggi. Paling enak untuk zoom pelan yang terkontrol."
+        case .exponential:
+            return "Rasio zoom konstan per geseran yang sama di seluruh rentang, seperti zoom kamera pada umumnya."
+        }
+    }
+
+    private var zoomDurationLabel: String {
+        String(format: "%.2f dtk", zoomCurve.durationSeconds)
+            .replacingOccurrences(of: ".", with: ",")
+    }
+
+    /// Pratinjau bentuk kurva aktif: sumbu x posisi slider, sumbu y
+    /// faktor zoom skala log (rentang contoh 0,5x–10x). Dekoratif saja.
+    private var zoomCurvePreview: some View {
+        GeometryReader { geo in
+            let width = geo.size.width
+            let height = geo.size.height
+            let range = 0.5...10.0
+            ZStack {
+                RoundedRectangle(cornerRadius: .dsRadiusMD)
+                    .fill(Color.dsSurface)
+                Path { path in
+                    let inset: CGFloat = 8
+                    for step in 0...20 {
+                        let t = Double(step) / 20
+                        let factor = zoomCurve.mapSliderToFactor(t, range: range)
+                        let yFraction = (log(factor) - log(range.lowerBound))
+                            / (log(range.upperBound) - log(range.lowerBound))
+                        let point = CGPoint(
+                            x: inset + CGFloat(t) * (width - inset * 2),
+                            y: height - inset
+                                - CGFloat(yFraction) * (height - inset * 2)
+                        )
+                        if step == 0 {
+                            path.move(to: point)
+                        } else {
+                            path.addLine(to: point)
+                        }
+                    }
+                }
+                .stroke(Color.dsAccent, lineWidth: 2)
+            }
+        }
+        .frame(height: 72)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func saveZoomCurve() {
+        SettingsStore.saveZoomCurve(
+            zoomCurve, to: preferences, in: modelContext
+        )
     }
 
     // MARK: - Mesin (komponen 6)

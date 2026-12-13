@@ -1,166 +1,327 @@
-// ZoomWheel.swift — S08: roda zoom melingkar (komponen 3).
+// ZoomWheel.swift — S08: slider zoom horizontal (komponen 3).
 //
-// Dial Ø120 dengan tick 0.5x–maxZoom, label faktor di tengah. Drag memutar
-// roda → faktor zoom mengikuti kurva kustom (logaritmik, dari ZoomCurve).
-// Haptic ringan tiap 0.1x; tap ganda reset ke 1.0x; di ujung optik label
-// menguning + haptic (at-limit). VoiceOver: adjustable slider langkah 0.1x.
-// Tap chip "0.5x" = ultrawide (bila tersedia dari audit S01).
+// PERBAIKAN 13 Des 2026 (instruksi xel "menu zoom outnya diganti slide
+// aja"): roda zoom melingkar Ø120 diganti slider horizontal di atas
+// ModeCarousel. Nama file dipertahankan ZoomWheel.swift supaya push
+// per-folder tidak perlu menghapus/menambah file; isinya ZoomSlider.
+// Slider jauh lebih pendek dari roda (82 pt vs 92/120 pt) sehingga
+// tumpukan kontrol bawah makin longgar — shutter + carousel tetap
+// terlihat di semua panel (aturan layout v9).
+//
+// Perilaku lama roda dipertahankan:
+// - Drag/tap di track = zoom presisi mengikuti kurva dari Pengaturan
+//   (Linear / Halus / Eksponensial — lihat ZoomCurve).
+// - Label detent 0.5x / 1x / 2x / 5x (yang relevan dengan rentang
+//   lensa aktif) bisa diketuk untuk lompat tepat ke nilai itu.
+// - Tap 0.5x = pindah lensa ultrawide (onUltrawideTap; di kamera depan
+//   engine memberi toast, saat merekam di kamera fisik juga toast).
+// - Haptic detent saat drag melewati 0.5/1/2/5x + magnet snap ±2%
+//   supaya mendarat tepat (penting: tepat 1.0x dari ultrawide fisik
+//   memicu kembali ke kamera utama di CaptureEngine).
+// - Tap ganda di track = reset ke 1.0x.
+// - Di ujung rentang label faktor menguning (at-limit).
+// - VoiceOver: adjustable slider langkah 0.1x.
+//
+// Gate publish (aturan ios_camera_port_checks): drag TIDAK mempublish
+// faktor ke engine tiap sampel — hanya bila berubah ≥1% relatif, saat
+// mendarat di detent, dan nilai akhir persis saat drag selesai. Thumb
+// + label lokal tetap mengikuti jari tiap sampel (state lokal slider,
+// bukan publish ke CameraView/engine).
 
 import SwiftUI
 
-struct ZoomWheel: View {
-    /// Faktor zoom aktif (0.5–max).
+struct ZoomSlider: View {
+    /// Faktor zoom aktif (0.5–max). Setter binding diteruskan CameraView
+    /// ke CaptureEngine.setZoomFactor.
     @Binding var factor: Double
-    /// Rentang zoom perangkat aktif.
+    /// Rentang zoom lensa aktif (0.5x belakang / 1x depan – maks perangkat).
     var range: ClosedRange<Double>
-    /// True bila ultrawide tersedia (audit S01).
+    /// True bila ultrawide tersedia (audit S01) — label 0.5x tetap
+    /// ditampilkan di kamera depan (tap-nya menghasilkan toast engine),
+    /// hanya diredupkan karena di luar rentang aktif.
     var hasUltrawide: Bool = true
-    /// Kurva zoom dari preferensi.
+    /// Kurva zoom dari Pengaturan.
     var curve = ZoomCurve()
-    /// Dipanggil saat faktor berubah (diteruskan ke CaptureEngine).
-    var onChange: ((Double) -> Void)?
-    /// Dipanggil saat pengguna mengetuk chip 0.5x (pindah lensa).
+    /// Dipanggil saat pengguna mengetuk detent 0.5x (pindah lensa).
     var onUltrawideTap: (() -> Void)?
     var clarity: Double = 0.75
-    /// Diameter dial; CameraView mengecilkannya saat panel mode terbuka
-    /// supaya shutter tidak terdorong keluar layar.
-    var diameter: CGFloat = 120
 
-    @State private var isDragging = false
-    @State private var lastHapticStep = 0
-    @State private var dragStartFactor: Double = 1.0
+    /// Posisi thumb selama drag (nil = thumb mengikuti `factor`).
+    @State private var dragT: Double?
+    /// Faktor yang ditampilkan label selama drag (belum tentu sudah
+    /// dipublish ke engine karena gate 1%).
+    @State private var displayFactor: Double = 1.0
+    /// Faktor terakhir yang benar-benar dipublish ke engine (gate drag).
+    @State private var lastPublished: Double = 1.0
+    /// Faktor sampel drag sebelumnya (deteksi melewati detent).
+    @State private var previousDragFactor: Double = 1.0
+    /// Deteksi tap ganda manual di track (reset 1.0x).
+    @State private var lastTapDate: Date?
+    @State private var lastTapT: Double = -1
+
     private var atOpticalLimit: Bool {
-        factor >= range.upperBound - 0.01 || factor <= range.lowerBound + 0.01
+        displayFactor >= range.upperBound - 0.01
+            || displayFactor <= range.lowerBound + 0.01
+    }
+
+    /// Detent yang ditampilkan sebagai label ketuk: 0.5x bila ultrawide
+    /// ada (walau di luar rentang depan), lalu 1/2/5x yang masuk rentang.
+    private var detentValues: [Double] {
+        var values: [Double] = []
+        if hasUltrawide { values.append(0.5) }
+        values += [1.0, 2.0, 5.0].filter {
+            $0 >= range.lowerBound - 0.001 && $0 <= range.upperBound + 0.001
+        }
+        return values
+    }
+
+    /// Detent di dalam rentang aktif (tick di track + magnet snap +
+    /// haptic lewati). 0.5x kamera depan tidak termasuk.
+    private var tickValues: [Double] {
+        detentValues.filter {
+            $0 >= range.lowerBound - 0.001 && $0 <= range.upperBound + 0.001
+        }
+    }
+
+    private var currentT: Double {
+        dragT ?? curve.mapFactorToSlider(factor, range: range)
     }
 
     var body: some View {
-        ZStack {
-            // Cakram kaca + busur progres aksen.
-            Circle()
-                .fill(Color.dsGlassDark.opacity(0.85))
-                .dsGlassCapsule(clarity: clarity)
-            Circle()
-                .trim(from: 0, to: progressFraction)
-                .stroke(Color.dsAccentOnDark, lineWidth: 3)
-                .rotationEffect(.degrees(-90))
-                .frame(width: diameter - 12, height: diameter - 12)
-            // Tick 0.5x / 1x / 2x / maks.
-            ForEach(tickValues, id: \.self) { value in
-                tickMark(for: value)
-            }
-            // Label faktor di tengah.
-            VStack(spacing: 0) {
-                Text(String(format: "%.1fx", factor))
-                    .font(.dsMono)
-                    .foregroundStyle(atOpticalLimit ? Color.dsWarningOnDark : Color.dsTextOnDark)
-                    .scaleEffect(isDragging ? 1.15 : 1.0)
-                    .animation(.dsFast, value: isDragging)
-                if hasUltrawide {
-                    Button("0.5x") {
-                        // PERBAIKAN 10 Des 2026: haptic saat pindah ke
-                        // lensa ultrawide.
-                        DSHaptics.selection()
-                        onUltrawideTap?()
-                    }
-                    .buttonStyle(DSPressButtonStyle())
-                    .font(.dsMonoSmall)
-                    .foregroundStyle(Color.dsAccentOnDark)
-                    // PERBAIKAN 13 Des 2026 (diagnosis v7 "menu bawah
-                    // tidak bisa ditekan"): target tap 0.5x sebelumnya
-                    // hanya sebesar teks mono kecil (jauh di bawah 44pt)
-                    // — tap meleset sedikit mengenai disc yang tidak
-                    // punya aksi tap tunggal dan terasa mati. Perbesar
-                    // area sentuh ke 44x28 tanpa mengubah tampilan teks.
-                    .frame(minWidth: 44, minHeight: 28)
-                    .contentShape(Rectangle())
-                    .accessibilityLabel("Lensa ultrawide 0,5 kali")
-                }
+        VStack(spacing: 2) {
+            track
+            detentRow
+        }
+        .padding(.horizontal, .dsSpace4)
+        .padding(.vertical, .dsSpace2)
+        // Kapsul kaca yang sama dengan ModeCarousel. Overlay dekoratif
+        // DSFallbackGlass di dalamnya sudah allowsHitTesting(false)
+        // sejak v8, jadi tap detent + drag track tidak tertelan —
+        // termasuk di jalur fallback iOS 17 perangkat tes.
+        .dsGlassCapsule(clarity: clarity)
+        .onAppear {
+            displayFactor = factor
+            lastPublished = factor
+        }
+        .onChange(of: factor) { _, newValue in
+            // Perubahan dari luar slider (pindah lensa, ganti kamera):
+            // label + gate mengikuti, kecuali sedang drag.
+            if dragT == nil {
+                displayFactor = newValue
+                lastPublished = newValue
             }
         }
-        .frame(width: diameter, height: diameter)
-        // Detent haptic ringan tiap 0.1x saat drag (lastHapticStep berubah
-        // tiap langkah 0.1x di onChanged di atas). Label faktor di tengah
-        // sudah membesar 1.15x selama drag (scaleEffect isDragging).
-        .sensoryFeedback(.impact(weight: .light), trigger: lastHapticStep)
-        .gesture(
-            DragGesture()
-                .onChanged { value in
-                    if !isDragging {
-                        isDragging = true
-                        dragStartFactor = factor
+    }
+
+    // MARK: - Track
+
+    private var track: some View {
+        GeometryReader { geo in
+            let width = geo.size.width
+            let thumbX = CGFloat(currentT) * width
+            // Bentuk-bentuk di ZStack ini murni dekoratif dan TIDAK
+            // menelan tap kontrol lain: tidak ada kontrol saudara di
+            // dalam track, gesture drag-nya milik container ini, dan
+            // tombol detent ada di baris terpisah di bawah.
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.white.opacity(0.25))
+                    .frame(height: 6)
+                Capsule()
+                    .fill(Color.dsAccentOnDark)
+                    .frame(width: max(thumbX, 6), height: 6)
+                ForEach(tickValues, id: \.self) { value in
+                    Rectangle()
+                        .fill(Color.white.opacity(0.55))
+                        .frame(width: 2, height: 10)
+                        .offset(
+                            x: CGFloat(curve.mapFactorToSlider(value, range: range))
+                                * width - 1
+                        )
+                }
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: 26, height: 26)
+                    .overlay {
+                        Circle()
+                            .fill(Color.dsAccent)
+                            .frame(width: 10, height: 10)
                     }
-                    // Gerak vertikal drag (naik = zoom in) dipetakan ke
-                    // faktor lewat kurva — 240pt drag = seluruh rentang.
-                    let delta = -value.translation.height / 240
-                    let t = dragT(from: dragStartFactor) + delta
-                    let clamped = min(max(t, 0), 1)
-                    let newFactor = curve.mapDragToFactor(clamped, range: range)
-                    let step = Int(newFactor * 10)
-                    if step != lastHapticStep {
-                        // PERBAIKAN 10 Des 2026: detent tiap 0.1x lewat
-                        // .sensoryFeedback (pola codebase — lihat GlassViews
-                        // + ModeCarousel), bukan UIImpactFeedbackGenerator
-                        // manual; trigger-nya lastHapticStep pada modifier
-                        // di atas.
-                        lastHapticStep = step
+                    .shadow(color: .black.opacity(0.3), radius: 4, x: 0, y: 2)
+                    .scaleEffect(dragT != nil ? 1.15 : 1.0)
+                    .animation(.dsFast, value: dragT != nil)
+                    .offset(x: thumbX - 13)
+            }
+            .frame(width: width, height: 36)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        handleDrag(
+                            locationX: value.location.x, width: width
+                        )
                     }
-                    factor = newFactor
-                    onChange?(newFactor)
-                }
-                .onEnded { _ in
-                    isDragging = false
-                }
-        )
-        .gesture(
-            TapGesture(count: 2)
-                .onEnded {
-                    // PERBAIKAN 10 Des 2026: haptic saat reset ke 1.0x.
-                    DSHaptics.selection()
-                    factor = 1.0
-                    onChange?(1.0)
-                }
-        )
+                    .onEnded { value in
+                        handleDragEnd(value: value, width: width)
+                    }
+            )
+        }
+        .frame(height: 36)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Zoom")
-        .accessibilityValue("Zoom \(String(format: "%.1f", factor)) kali")
+        .accessibilityValue(
+            "Zoom \(String(format: "%.1f", displayFactor)) kali"
+        )
         .accessibilityAdjustableAction { direction in
             let step = 0.1
             let next = direction == .increment
                 ? min(factor + step, range.upperBound)
                 : max(factor - step, range.lowerBound)
-            factor = next
-            onChange?(next)
+            publish(next)
+            displayFactor = next
         }
     }
 
-    private var progressFraction: CGFloat {
-        let logMin = log(range.lowerBound)
-        let logMax = log(range.upperBound)
-        guard logMax > logMin else { return 0 }
-        return CGFloat((log(factor) - logMin) / (logMax - logMin))
+    // MARK: - Baris detent + label faktor
+
+    private var detentRow: some View {
+        HStack(spacing: .dsSpace2) {
+            Text(String(format: "%.1fx", displayFactor))
+                .font(.dsMono)
+                .foregroundStyle(
+                    atOpticalLimit
+                        ? Color.dsWarningOnDark : Color.dsTextOnDark
+                )
+                .frame(minWidth: 56, alignment: .leading)
+                .accessibilityHidden(true)
+            Spacer()
+            ForEach(detentValues, id: \.self) { value in
+                detentButton(value)
+            }
+        }
+        .frame(height: 28)
     }
 
-    private var tickValues: [Double] {
-        var values: [Double] = [range.lowerBound, 1.0, 2.0]
-        if range.upperBound > 2 { values.append(range.upperBound) }
-        return Array(Set(values.filter { $0 >= range.lowerBound && $0 <= range.upperBound }))
-            .sorted()
+    private func detentButton(_ value: Double) -> some View {
+        let isSelected = abs(log(displayFactor / value)) < 0.02
+        let isOutsideRange = value < range.lowerBound - 0.001
+        return Button {
+            tapDetent(value)
+        } label: {
+            Text(detentLabel(value))
+                .font(.dsMonoSmall)
+                .fontWeight(isSelected ? .bold : .medium)
+                .foregroundStyle(
+                    isSelected
+                        ? Color.dsAccentOnDark
+                        : Color.dsTextOnDark.opacity(isOutsideRange ? 0.45 : 0.85)
+                )
+                .padding(.horizontal, .dsSpace2)
+                .frame(minWidth: 44, minHeight: 28)
+                .background(
+                    isSelected
+                        ? Color.dsAccentSoft.opacity(0.25) : Color.clear,
+                    in: .capsule
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(DSPressButtonStyle())
+        .accessibilityLabel(
+            value == 0.5
+                ? "Lensa ultrawide 0,5 kali"
+                : "Zoom \(detentLabel(value))"
+        )
     }
 
-    private func dragT(from factor: Double) -> Double {
-        let logMin = log(range.lowerBound)
-        let logMax = log(range.upperBound)
-        guard logMax > logMin else { return 0 }
-        return (log(factor) - logMin) / (logMax - logMin)
+    private func detentLabel(_ value: Double) -> String {
+        value == 0.5 ? "0.5x" : String(format: "%.0fx", value)
     }
 
-    @ViewBuilder
-    private func tickMark(for value: Double) -> some View {
-        let angle = Angle(degrees: -90 + dragT(from: value) * 360)
-        Rectangle()
-            .fill(Color.dsTextOnDark.opacity(0.6))
-            .frame(width: 2, height: value == 1.0 ? 10 : 6)
-            .offset(y: -(diameter / 2 - 8))
-            .rotationEffect(angle)
+    // MARK: - Drag / tap
+
+    private func handleDrag(locationX: CGFloat, width: CGFloat) {
+        guard width > 0 else { return }
+        let t = min(max(Double(locationX / width), 0), 1)
+        let raw = curve.mapSliderToFactor(t, range: range)
+        let snapped = snapToDetent(raw)
+        // Haptic detent saat melewati / mendarat di 0.5/1/2/5x.
+        for detent in tickValues
+        where (previousDragFactor - detent) * (snapped - detent) < 0
+            || (snapped == detent && previousDragFactor != detent) {
+            DSHaptics.selection()
+        }
+        previousDragFactor = snapped
+        displayFactor = snapped
+        // Thumb menempel di detent selama magnet snap aktif, selain itu
+        // mengikuti jari persis.
+        dragT = snapped != raw
+            ? curve.mapFactorToSlider(snapped, range: range)
+            : t
+        // Gate publish: hanya perubahan ≥1% relatif atau mendarat di
+        // detent yang diteruskan ke engine (lihat header file).
+        if abs(log(snapped / lastPublished)) >= 0.01
+            || tickValues.contains(snapped) {
+            publish(snapped)
+        }
+    }
+
+    private func handleDragEnd(value: DragGesture.Value, width: CGFloat) {
+        let isTap = abs(value.translation.width) < 8
+            && abs(value.translation.height) < 8
+        // Nilai akhir persis selalu dipublish (gate drag tidak boleh
+        // menelan posisi berhenti jari).
+        publish(displayFactor)
+        dragT = nil
+        // Bila engine menolak (mis. toast pindah lensa saat merekam /
+        // faktor dijepit rentang device), label kembali ke faktor
+        // aktif sebenarnya, bukan klaim slider.
+        displayFactor = factor
+        lastPublished = factor
+        previousDragFactor = factor
+        guard isTap, width > 0 else { return }
+        // Tap ganda di track = reset 1.0x (perilaku roda lama).
+        let t = min(max(Double(value.location.x / width), 0), 1)
+        let now = Date()
+        if let lastTapDate,
+           now.timeIntervalSince(lastTapDate) < 0.35,
+           abs(t - lastTapT) < 0.08 {
+            self.lastTapDate = nil
+            DSHaptics.selection()
+            publish(1.0)
+            displayFactor = factor
+            lastPublished = factor
+        } else {
+            lastTapDate = now
+            lastTapT = t
+        }
+    }
+
+    private func tapDetent(_ value: Double) {
+        DSHaptics.selection()
+        if value == 0.5 {
+            // Sudah di ultrawide: tidak ada yang perlu dipindah.
+            guard abs(factor - 0.5) >= 0.01 else { return }
+            // Pindah lensa (transisi blur / toast depan / toast merekam)
+            // ditangani CameraView + CaptureEngine seperti chip roda lama.
+            onUltrawideTap?()
+            return
+        }
+        publish(value)
+        displayFactor = factor
+        lastPublished = factor
+        previousDragFactor = factor
+    }
+
+    /// Magnet snap ±2% (skala log) ke detent terdekat di dalam rentang.
+    private func snapToDetent(_ value: Double) -> Double {
+        for detent in tickValues where abs(log(value / detent)) < 0.02 {
+            return detent
+        }
+        return value
+    }
+
+    private func publish(_ value: Double) {
+        factor = value
+        lastPublished = value
     }
 }

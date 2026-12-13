@@ -129,6 +129,12 @@ struct ProcessedPreviewView: UIViewRepresentable {
             // Aspect-FILL: skala ke sisi terbesar, crop tengah.
             // Urutan transform: skala dulu, lalu translasi (concatenating
             // menerapkan kiri dulu) — jangan dibalik.
+            // PERBAIKAN 13 Des 2026 (sudut hitam Horizon Lock): extent
+            // frame bisa berorigin bukan nol (hasil `oriented`/bokeh);
+            // transform di bawah mengasumsikan origin nol, jadi origin
+            // dinormalisasi dulu supaya konten tidak bergeser/mengecil
+            // di drawable. Rotasi koreksi + skala penutup sudut di
+            // bawah tidak berubah.
             let drawableSize = view.drawableSize
             guard drawableSize.width > 0, drawableSize.height > 0 else { return }
             let scale = max(
@@ -142,7 +148,11 @@ struct ProcessedPreviewView: UIViewRepresentable {
                 translationX: (drawableSize.width - scaledWidth) / 2,
                 y: (drawableSize.height - scaledHeight) / 2
             )
-            var total = CGAffineTransform(scaleX: scale, y: scale)
+            var total = CGAffineTransform(
+                translationX: -image.extent.origin.x,
+                y: -image.extent.origin.y
+            )
+                .concatenating(CGAffineTransform(scaleX: scale, y: scale))
                 .concatenating(translate)
 
             // Rotasi koreksi (Soft EIS / Horizon) mengelilingi tengah
