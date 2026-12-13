@@ -61,7 +61,7 @@ struct LevelerView: View, Equatable {
     // (tidak digambar); roll dibandingkan terkuantisasi 0,25° untuk
     // garis + derajat bulat bertanda untuk label, supaya publish gyro
     // 0,1° yang tidak mengubah tampilan tidak mengevaluasi ulang leveler.
-    static func == (lhs: LevelerView, rhs: LevelerView) -> Bool {
+    nonisolated static func == (lhs: LevelerView, rhs: LevelerView) -> Bool {
         lhs.isLevel == rhs.isLevel
             && lhs.isHorizon360 == rhs.isHorizon360
             && Int(lhs.rollDegrees) == Int(rhs.rollDegrees)
@@ -123,7 +123,7 @@ struct HistogramView: View, Equatable {
     // terkuantisasi (bin 0,004 ≈ 0,18 pt tinggi batang) + penilaian
     // eksposur + flag clipping, supaya publish yang tidak mengubah
     // tampilan tidak membangun ulang 64 batang.
-    static func == (lhs: HistogramView, rhs: HistogramView) -> Bool {
+    nonisolated static func == (lhs: HistogramView, rhs: HistogramView) -> Bool {
         switch (lhs.histogram, rhs.histogram) {
         case (nil, nil):
             return true
@@ -204,7 +204,7 @@ struct FocusTargetView: View, Equatable {
     // koordinat Vision bergetar di desimal kecil walau wajah diam
     // (gate engine hanya kesamaan persis). Kuantisasi 0,002
     // (≈0,8 pt di layar) melewatkan getaran tak terlihat itu.
-    static func == (lhs: FocusTargetView, rhs: FocusTargetView) -> Bool {
+    nonisolated static func == (lhs: FocusTargetView, rhs: FocusTargetView) -> Bool {
         guard lhs.focusPoint == rhs.focusPoint,
               lhs.isFocusing == rhs.isFocusing,
               lhs.faceRects.count == rhs.faceRects.count
