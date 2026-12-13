@@ -108,6 +108,33 @@ enum ThermalCap: Equatable {
     }
 }
 
+/// Nilai runtime SEBENARNYA untuk layar Diagnostik (PERBAIKAN 13 Des
+/// 2026, chip 4K/60): device + format yang benar-benar aktif di sesi,
+/// bukan nilai yang diminta/dihitung saat konfigurasi. Diisi
+/// CaptureEngine.refreshRuntimeDiagnostics() dari videoDevice.activeFormat
+/// SETELAH commitConfiguration, publish di-gate (hanya saat berubah).
+/// TEMPAT INTEGRASI koordinator: nilai horizon/bokeh agent lain
+/// ditambahkan sebagai field baru di struct ini + satu reportRow di
+/// DiagnosticsView.runtimeSection — jangan buat seksi terpisah.
+struct RuntimeDiagnostics: Equatable {
+    /// Mode kamera saat ini, mis. "Video · lensa Wide".
+    var modeLabel = "—"
+    /// Device aktif: "Fisik · belakang · Back Camera (builtInWideAngleCamera)".
+    var deviceLabel = "—"
+    /// Format yang DIMINTA tangga format, mis. "3840x2160 @ 60 fps".
+    var requestedFormatLabel = "—"
+    /// Format AKTIF dari activeFormat, mis. "3840x2160 @ 60 fps".
+    var activeFormatLabel = "—"
+    /// Kenapa format dibatasi (pipeline/suhu), atau "Tanpa batas".
+    var capReasonLabel = "—"
+    /// Mode stabilisasi aktif (penyebab cap pipeline yang sering lupa).
+    var stabilizationLabel = "—"
+    /// Filter aktif (penyebab cap pipeline lain).
+    var filterLabel = "—"
+    /// Batas suhu aktif (thermalCap).
+    var thermalLabel = "—"
+}
+
 /// Pembungkus Sendable untuk AVCaptureSession supaya bisa dipakai dari
 /// session queue di bawah Swift 6 strict concurrency.
 private final class SessionBox: @unchecked Sendable {
@@ -183,6 +210,9 @@ final class CaptureEngine: NSObject, ObservableObject {
     /// Nil bila kualitas penuh. Menggantikan fallbackNote saat panas supaya
     /// tidak ada dua chip dengan isi yang sama.
     @Published private(set) var thermalNote: String?
+    /// Nilai runtime sebenarnya untuk Diagnostik — lihat
+    /// RuntimeDiagnostics. Publish di-gate di refreshRuntimeDiagnostics().
+    @Published private(set) var runtimeDiagnostics = RuntimeDiagnostics()
 
     let session: AVCaptureSession
     let stabilization = StabilizationEngine()
@@ -205,6 +235,10 @@ final class CaptureEngine: NSObject, ObservableObject {
     /// Dimensi sensor format aktif (landscape, mis. 3840×2160) — dipakai
     /// pipeline untuk ukuran video potret (dibalik: 2160×3840).
     private var videoDimensions = CGSize(width: 3840, height: 2160)
+    /// Label format yang terakhir DIMINTA tangga format (untuk
+    /// Diagnostik: membedakan "tangga memilih 30 fps" vs "sesi
+    /// mengubah format setelah diminta 60 fps").
+    private var lastRequestedFormatLabel = "—"
     /// Snapshot tracking lintas ganti lensa (M3 — FaceTrackingContinuity).
     private var trackingContinuity = FaceTrackingContinuity()
     private let store: CaptureStore
@@ -291,6 +325,9 @@ final class CaptureEngine: NSObject, ObservableObject {
            state == .ready, !isRecording {
             configureSession(mode: mode, lens: currentLens)
         }
+        // Filter/kurva bisa berubah tanpa rekonfigurasi — label
+        // Diagnostik tetap harus ikut (publish di-gate, murah).
+        refreshRuntimeDiagnostics()
     }
 
     /// Mode stabilisasi (S07) — diterapkan ke gyro + pipeline.
@@ -310,6 +347,7 @@ final class CaptureEngine: NSObject, ObservableObject {
             refreshProcessingFlag()
             configureSession(mode: mode, lens: currentLens)
         }
+        refreshRuntimeDiagnostics()
     }
 
     /// Mirror (S10) — hanya berlaku kamera depan.
@@ -347,11 +385,13 @@ final class CaptureEngine: NSObject, ObservableObject {
         }
         if isRecording {
             pendingThermalReconfigure = true
+            refreshRuntimeDiagnostics()
             return
         }
         if self.state == .ready {
             configureSession(mode: mode, lens: currentLens)
         }
+        refreshRuntimeDiagnostics()
     }
 
     /// Terapkan rekonfigurasi thermal yang tertunda (dipanggil setelah
@@ -377,8 +417,15 @@ final class CaptureEngine: NSObject, ObservableObject {
         // jadi commitConfiguration() jalan dulu, baru flag jatuh. Urutan
         // ini penting: mirror hanya boleh disentuh setelah konfigurasi
         // benar-benar di-commit (log crash v4, 9 Des 2026).
+        // PERBAIKAN 13 Des 2026 (chip 30 fps): jalur sukses commit
+        // EKSPLISIT di akhir fungsi (didCommit) supaya chip/diagnostik
+        // membaca activeFormat SETELAH commit — sesi bisa mengubah
+        // format saat output ditambahkan/di-commit, dan membaca
+        // sebelum commit melaporkan format yang diminta, bukan yang
+        // aktif. Defer hanya menutup jalur error/return dini.
+        var didCommit = false
         defer { sessionConfiguring = false }
-        defer { session.commitConfiguration() }
+        defer { if !didCommit { session.commitConfiguration() } }
         session.sessionPreset = .inputPriority
 
         for input in session.inputs { session.removeInput(input) }
@@ -421,7 +468,16 @@ final class CaptureEngine: NSObject, ObservableObject {
                 default: return .builtInWideAngleCamera
                 }
             }()
-            return AVCaptureDevice.default(type, for: .video, position: position)
+            // PERBAIKAN 13 Des 2026: utamakan device FISIK dari hasil
+            // discovery yang sudah diambil di atas. Fallback lama
+            // AVCaptureDevice.default(for: .video) mengembalikan
+            // kamera VIRTUAL DualWide — diam-diam membatalkan
+            // perbaikan 4K/60 mode Video bila lookup tipe gagal.
+            // Fallback itu kini jalan terakhir saja, dan Diagnostik
+            // menampilkan tipe device aktif apa adanya.
+            return discovery.devices.first {
+                $0.deviceType == type && $0.position == position
+            } ?? AVCaptureDevice.default(type, for: .video, position: position)
                 ?? AVCaptureDevice.default(for: .video)
         }()
         guard let device else {
@@ -452,55 +508,22 @@ final class CaptureEngine: NSObject, ObservableObject {
         }
 
         processor.stabilizationActive = stabilization.mode != .hardware
-        // Format per mode (thermal + batas pipeline olahan).
+        // Format per mode (thermal + batas pipeline olahan). Dipilih di
+        // sini, tapi DITERAPKAN setelah semua output ditambahkan
+        // (PERBAIKAN 13 Des 2026): menambah output (foto/movie/data/
+        // audio) bisa membuat sesi mengganti activeFormat, jadi format
+        // yang dipasang sebelum output belum tentu yang aktif.
         let (format, fpsValue, note) = Self.format(
             for: device, mode: mode, thermalCap: thermalCap,
-            processedCap: processedFormatCapActive
+            processedCap: processedFormatCapActive,
+            processedCapNote: processedCapNote
         )
-        do {
-            try device.lockForConfiguration()
-            device.activeFormat = format
-            let frameDuration: CMTime
-            switch mode {
-            case .timeLapse:
-                // Rekam 2 fps (selang 0,5 dtk) → putar 15x di 30 fps.
-                frameDuration = CMTime(value: 1, timescale: 2)
-            case .slowMotion:
-                frameDuration = CMTime(value: 1, timescale: CMTimeScale(fpsValue))
-            default:
-                frameDuration = CMTime(value: 1, timescale: CMTimeScale(fpsValue))
-            }
-            device.activeVideoMinFrameDuration = frameDuration
-            device.activeVideoMaxFrameDuration = frameDuration
-            // Zoom awal dalam skala UI: 0.5x bila lensa ultrawide dipilih,
-            // else 1.0x. Pada ultrawide FISIK, device 1.0x = UI 0.5x.
-            // Jepit ke rentang device AKTIF (menyetel di bawah min bisa
-            // melempar NSException).
-            let isVirtual = device.deviceType == .builtInTripleCamera
-                || device.deviceType == .builtInDualCamera
-                || device.deviceType == .builtInDualWideCamera
-            let uiZoomScale = !isVirtual && lens?.type == .ultrawide ? 0.5 : 1.0
-            zoomController.noteActiveDevice(
-                isVirtual: isVirtual, uiZoomScale: uiZoomScale
-            )
-            let startZoomUI = lens?.type == .ultrawide ? 0.5 : 1.0
-            let deviceLower = Double(device.minAvailableVideoZoomFactor)
-            let deviceUpper = Double(device.maxAvailableVideoZoomFactor)
-            let startZoomDevice = min(
-                max(startZoomUI / uiZoomScale, deviceLower), deviceUpper
-            )
-            device.videoZoomFactor = CGFloat(startZoomDevice)
-            zoomFactor = startZoomDevice * uiZoomScale
-            zoomController.syncFactor(zoomFactor)
-            // Rentang roda dalam skala UI. Kamera fisik wide mulai 1.0x
-            // (0.5x lewat chip = ganti device); ultrawide fisik 0.5x.
-            zoomRange = (deviceLower * uiZoomScale)...(deviceUpper * uiZoomScale)
-            device.unlockForConfiguration()
-        } catch {
-            state = .error("Tidak dapat mengatur format kamera: \(error.localizedDescription)")
-            return
-        }
-        proLimits = ProLimits.from(device: device)
+        let requestedDims = CMVideoFormatDescriptionGetDimensions(
+            format.formatDescription
+        )
+        let requestedFPS = mode == .timeLapse ? 2 : fpsValue
+        lastRequestedFormatLabel =
+            "\(requestedDims.width)x\(requestedDims.height) @ \(Int(requestedFPS.rounded())) fps"
 
         if session.canAddOutput(photoOutput) {
             session.addOutput(photoOutput)
@@ -547,10 +570,93 @@ final class CaptureEngine: NSObject, ObservableObject {
             }
         }
 
+        // Terapkan format + zoom SETELAH semua output masuk sesi.
+        do {
+            try device.lockForConfiguration()
+            device.activeFormat = format
+            // Time-Lapse rekam 2 fps (selang 0,5 dtk) → putar 15x di
+            // 30 fps; mode lain fps tangga format. Durasi dijepit ke
+            // rentang format (PERBAIKAN 13 Des 2026): menyetel di luar
+            // rentang melempar NSException, dan format 59,94 fps tidak
+            // boleh dipaksa 1/60 persis.
+            let frameDuration = Self.clampedFrameDuration(
+                fps: mode == .timeLapse ? 2 : fpsValue, format: format
+            )
+            device.activeVideoMinFrameDuration = frameDuration
+            device.activeVideoMaxFrameDuration = frameDuration
+            // Zoom awal dalam skala UI: 0.5x bila lensa ultrawide dipilih,
+            // else 1.0x. Pada ultrawide FISIK, device 1.0x = UI 0.5x.
+            // Jepit ke rentang device AKTIF (menyetel di bawah min bisa
+            // melempar NSException).
+            let isVirtual = device.deviceType == .builtInTripleCamera
+                || device.deviceType == .builtInDualCamera
+                || device.deviceType == .builtInDualWideCamera
+            let uiZoomScale = !isVirtual && lens?.type == .ultrawide ? 0.5 : 1.0
+            zoomController.noteActiveDevice(
+                isVirtual: isVirtual, uiZoomScale: uiZoomScale
+            )
+            let startZoomUI = lens?.type == .ultrawide ? 0.5 : 1.0
+            let deviceLower = Double(device.minAvailableVideoZoomFactor)
+            let deviceUpper = Double(device.maxAvailableVideoZoomFactor)
+            let startZoomDevice = min(
+                max(startZoomUI / uiZoomScale, deviceLower), deviceUpper
+            )
+            device.videoZoomFactor = CGFloat(startZoomDevice)
+            zoomFactor = startZoomDevice * uiZoomScale
+            zoomController.syncFactor(zoomFactor)
+            // Rentang roda dalam skala UI. Kamera fisik wide mulai 1.0x
+            // (0.5x lewat chip = ganti device); ultrawide fisik 0.5x.
+            zoomRange = (deviceLower * uiZoomScale)...(deviceUpper * uiZoomScale)
+            device.unlockForConfiguration()
+        } catch {
+            state = .error("Tidak dapat mengatur format kamera: \(error.localizedDescription)")
+            return
+        }
+        proLimits = ProLimits.from(device: device)
+
         applyStabilizationToConnection()
         applyMirrorToConnection()
         if let connection = movieOutput.connection(with: .video) {
             connection.videoOrientation = .portrait
+        }
+
+        // Commit EKSPLISIT sebelum membaca label (lihat didCommit di
+        // atas): chip harus melaporkan format yang benar-benar aktif
+        // sesudah sesi selesai dikonfigurasi, bukan yang diminta.
+        session.commitConfiguration()
+        didCommit = true
+
+        // PERBAIKAN 13 Des 2026: bila sesi tetap mengganti format saat
+        // commit (mis. kombinasi output tidak sanggup 4K/60), pasang
+        // ulang format pilihan SEKALI di luar blok konfigurasi. Bila
+        // sesudah itu pun tidak cocok, chip + catatan melaporkan
+        // nilai aktif apa adanya — tidak mengklaim 4K/60.
+        var effectiveNote = note
+        if !Self.activeFormatMatches(
+            device: device, format: format,
+            fps: mode == .timeLapse ? 2 : fpsValue
+        ) {
+            do {
+                try device.lockForConfiguration()
+                device.activeFormat = format
+                let frameDuration = Self.clampedFrameDuration(
+                    fps: mode == .timeLapse ? 2 : fpsValue, format: format
+                )
+                device.activeVideoMinFrameDuration = frameDuration
+                device.activeVideoMaxFrameDuration = frameDuration
+                device.unlockForConfiguration()
+            } catch {
+                // Gagal kunci: label di bawah tetap dari activeFormat
+                // sebenarnya, jadi kegagalan ini tidak disembunyikan.
+            }
+            if !Self.activeFormatMatches(
+                device: device, format: format,
+                fps: mode == .timeLapse ? 2 : fpsValue
+            ) {
+                let actual = Self.activeFormatLabel(for: device)
+                effectiveNote = [effectiveNote, "Format aktif \(actual)"]
+                    .compactMap { $0 }.joined(separator: " · ")
+            }
         }
 
         let dims = CMVideoFormatDescriptionGetDimensions(
@@ -558,20 +664,23 @@ final class CaptureEngine: NSObject, ObservableObject {
         )
         videoDimensions = CGSize(width: CGFloat(dims.width), height: CGFloat(dims.height))
         resolutionLabel = "\(dims.width)x\(dims.height)"
-        fps = Int(fpsValue)
+        // FPS chip dari frame duration AKTIF perangkat, bukan fpsValue
+        // yang diminta tangga format (PERBAIKAN 13 Des 2026).
+        fps = Self.actualFPS(for: device)
         if thermalCap == .full {
-            fallbackNote = note
+            fallbackNote = effectiveNote
             thermalNote = nil
         } else {
             // Saat panas, catatan format tampil sebagai chip thermal saja
             // (bukan dua chip dengan isi yang sama).
             fallbackNote = nil
-            thermalNote = note ?? "\(thermalCap.chipPrefix ?? "Perangkat panas") — memakai \(resolutionLabel) · \(fps) fps"
+            thermalNote = effectiveNote ?? "\(thermalCap.chipPrefix ?? "Perangkat panas") — memakai \(resolutionLabel) · \(fps) fps"
         }
         modeNote = Self.modeNote(
-            for: mode, fps: fpsValue,
+            for: mode, fps: Double(fps),
             bokehActive: useProcessedPreview && processedPreviewFailureReason == nil
         )
+        refreshRuntimeDiagnostics()
         state = .ready
         // Motion jalan selama viewfinder aktif (leveler butuh attitude di
         // semua mode stabilisasi, termasuk Hardware).
@@ -597,10 +706,130 @@ final class CaptureEngine: NSObject, ObservableObject {
             || stabilization.mode != .hardware
     }
 
+    /// Alasan SPESIFIK batas pipeline 1080p/30 (PERBAIKAN 13 Des 2026,
+    /// chip Video "30 fps"): catatan lama "Efek live dibatasi…"
+    /// generik — pengguna yang lupa Horizon/filter masih aktif dari
+    /// tes sebelumnya tidak tahu kenapa Video biasa ikut 30 fps, dan
+    /// tidak tahu cara kembali ke 4K/60. Stabilisasi + filter
+    /// tersimpan di preferensi, jadi batas ini bertahan antar sesi.
+    private var processedCapNote: String? {
+        guard processedFormatCapActive else { return nil }
+        switch mode {
+        case .cinematic:
+            return "Cinematic dibatasi 1080p/30 agar bokeh live stabil"
+        case .filter:
+            return "Filter dibatasi 1080p/30 agar efek live stabil"
+        default:
+            break
+        }
+        if stabilization.mode != .hardware {
+            let name = stabilization.mode == .softEIS
+                ? "Soft EIS" : "Horizon Lock"
+            return "\(name) aktif — Video 1080p/30. Hardware = 4K/60"
+        }
+        if activeFilter != .natural {
+            return "Filter \(activeFilter.displayName) aktif — Video 1080p/30. Natural = 4K/60"
+        }
+        return "Efek live dibatasi 1080p/30 agar stabil"
+    }
+
+    // MARK: - Format aktif sebenarnya (chip + Diagnostik)
+
+    /// FPS sebenarnya perangkat: dari activeVideoMinFrameDuration
+    /// yang aktif; bila tidak valid, plafon format aktif.
+    private static func actualFPS(for device: AVCaptureDevice) -> Int {
+        let duration = device.activeVideoMinFrameDuration
+        if duration.isValid, duration.seconds > 0 {
+            return Int((1 / duration.seconds).rounded())
+        }
+        let maxFPS = device.activeFormat.videoSupportedFrameRateRanges
+            .map(\.maxFrameRate).max() ?? 0
+        return Int(maxFPS.rounded())
+    }
+
+    /// Label format aktif, mis. "3840x2160 @ 60 fps" (+ " · binned").
+    private static func activeFormatLabel(for device: AVCaptureDevice) -> String {
+        let dims = CMVideoFormatDescriptionGetDimensions(
+            device.activeFormat.formatDescription
+        )
+        let binned = device.activeFormat.isVideoBinned ? " · binned" : ""
+        return "\(dims.width)x\(dims.height) @ \(actualFPS(for: device)) fps\(binned)"
+    }
+
+    /// True bila format aktif = format pilihan (dimensi sama) dan fps
+    /// aktif mencapai fps pilihan (toleransi 1 fps untuk 59,94).
+    private static func activeFormatMatches(
+        device: AVCaptureDevice, format: AVCaptureDevice.Format, fps: Double
+    ) -> Bool {
+        let active = CMVideoFormatDescriptionGetDimensions(
+            device.activeFormat.formatDescription
+        )
+        let chosen = CMVideoFormatDescriptionGetDimensions(
+            format.formatDescription
+        )
+        guard active.width == chosen.width, active.height == chosen.height
+        else { return false }
+        return Double(actualFPS(for: device)) >= fps - 1
+    }
+
+    /// Durasi frame untuk fps target, dijepit ke rentang frame-rate
+    /// format. Menyetel activeVideoMin/MaxFrameDuration di luar
+    /// rentang melempar NSException (mis. memaksa 1/60 pada format
+    /// plafon 59,94 fps, atau 0,5 dtk pada format min 24 fps).
+    private static func clampedFrameDuration(
+        fps: Double, format: AVCaptureDevice.Format
+    ) -> CMTime {
+        let ranges = format.videoSupportedFrameRateRanges
+        let range = ranges.first { $0.maxFrameRate >= fps - 0.5 }
+            ?? ranges.max { $0.maxFrameRate < $1.maxFrameRate }
+        guard let range else {
+            return CMTime(value: 1, timescale: CMTimeScale(max(fps, 1)))
+        }
+        var seconds = 1 / max(fps, 0.1)
+        seconds = max(seconds, range.minFrameDuration.seconds)
+        seconds = min(seconds, range.maxFrameDuration.seconds)
+        return CMTime(seconds: seconds, preferredTimescale: 60_000)
+    }
+
+    /// Isi ulang runtimeDiagnostics dari keadaan sebenarnya.
+    /// Publish di-gate: hanya assign bila berubah (aturan v7).
+    private func refreshRuntimeDiagnostics() {
+        var next = RuntimeDiagnostics()
+        next.modeLabel = mode.displayName
+            + (currentLens.map { " · lensa \($0.type.displayName)" } ?? "")
+        next.requestedFormatLabel = lastRequestedFormatLabel
+        next.stabilizationLabel = stabilization.mode.displayName
+        next.filterLabel = activeFilter.displayName
+        next.thermalLabel = thermalCap == .full
+            ? "Normal — tanpa batas suhu"
+            : (thermalCap.chipPrefix ?? "Panas")
+        if thermalCap != .full {
+            next.capReasonLabel = "Suhu perangkat — kualitas diturunkan"
+        } else if let capNote = processedCapNote {
+            next.capReasonLabel = capNote
+        } else {
+            next.capReasonLabel = "Tanpa batas pipeline/suhu"
+        }
+        if let device = videoDevice {
+            let isVirtual = device.deviceType == .builtInTripleCamera
+                || device.deviceType == .builtInDualCamera
+                || device.deviceType == .builtInDualWideCamera
+            let kind = isVirtual ? "Virtual" : "Fisik"
+            let position = device.position == .front ? "depan" : "belakang"
+            next.deviceLabel = "\(kind) · \(position) · "
+                + "\(device.localizedName) (\(device.deviceType.rawValue))"
+            next.activeFormatLabel = Self.activeFormatLabel(for: device)
+        }
+        if next != runtimeDiagnostics {
+            runtimeDiagnostics = next
+        }
+    }
+
     private static func format(
         for device: AVCaptureDevice, mode: CameraMode,
         thermalCap: ThermalCap = .full,
-        processedCap: Bool = false
+        processedCap: Bool = false,
+        processedCapNote: String? = nil
     ) -> (AVCaptureDevice.Format, Double, String?) {
         switch mode {
         case .slowMotion:
@@ -610,7 +839,8 @@ final class CaptureEngine: NSObject, ObservableObject {
         default:
             return bestFormat(
                 for: device, mode: mode, thermalCap: thermalCap,
-                processedCap: processedCap
+                processedCap: processedCap,
+                processedCapNote: processedCapNote
             )
         }
     }
@@ -641,7 +871,8 @@ final class CaptureEngine: NSObject, ObservableObject {
         for device: AVCaptureDevice,
         mode: CameraMode = .video,
         thermalCap: ThermalCap = .full,
-        processedCap: Bool = false
+        processedCap: Bool = false,
+        processedCapNote: String? = nil
     ) -> (AVCaptureDevice.Format, Double, String?) {
         let formats = device.formats
 
@@ -655,29 +886,47 @@ final class CaptureEngine: NSObject, ObservableObject {
         func candidate(
             width: Int32, height: Int32, fps: Double
         ) -> AVCaptureDevice.Format? {
+            // Toleransi 0,5 fps (PERBAIKAN 13 Des 2026): format
+            // berplafon 59,94 fps adalah format "60 fps" — syarat
+            // kaku >= 60 akan membuangnya dan tangga jatuh ke 30 fps.
+            // Syarat stabilisasi/binned di bawah hanya PREFERENSI
+            // urutan, bukan saringan: fallback terakhir matches.first,
+            // jadi keduanya tidak pernah membuang kandidat 60 fps.
             let matches = formats.filter {
                 let d = dims($0)
-                return d.width == width && d.height == height && maxFPS($0) >= fps
+                return d.width == width && d.height == height
+                    && maxFPS($0) >= fps - 0.5
+            }
+            func stabilized(_ f: AVCaptureDevice.Format) -> Bool {
+                f.isVideoStabilizationModeSupported(.cinematic)
+                    || f.isVideoStabilizationModeSupported(.standard)
             }
             return matches.first(where: {
-                !$0.isVideoBinned
-                    && ($0.isVideoStabilizationModeSupported(.cinematic)
-                        || $0.isVideoStabilizationModeSupported(.standard))
-            }) ?? matches.first(where: { !$0.isVideoBinned }) ?? matches.first
+                maxFPS($0) >= fps && !$0.isVideoBinned && stabilized($0)
+            }) ?? matches.first(where: {
+                !$0.isVideoBinned && stabilized($0)
+            }) ?? matches.first(where: { !$0.isVideoBinned })
+                ?? matches.first
         }
         let isVirtual = device.deviceType == .builtInTripleCamera
             || device.deviceType == .builtInDualCamera
             || device.deviceType == .builtInDualWideCamera
 
         if processedCap {
+            // Catatan spesifik dari engine (Horizon/filter disebut
+            // namanya); label generik hanya fallback pemanggil lama.
             let label: String
-            switch mode {
-            case .cinematic:
-                label = "Cinematic dibatasi 1080p/30 agar bokeh live stabil"
-            case .filter:
-                label = "Filter dibatasi 1080p/30 agar efek live stabil"
-            default:
-                label = "Efek live dibatasi 1080p/30 agar stabil"
+            if let processedCapNote {
+                label = processedCapNote
+            } else {
+                switch mode {
+                case .cinematic:
+                    label = "Cinematic dibatasi 1080p/30 agar bokeh live stabil"
+                case .filter:
+                    label = "Filter dibatasi 1080p/30 agar efek live stabil"
+                default:
+                    label = "Efek live dibatasi 1080p/30 agar stabil"
+                }
             }
             if let f = candidate(width: 1920, height: 1080, fps: 30) {
                 return (f, 30, thermalCap == .full ? label : nil)
@@ -983,8 +1232,12 @@ final class CaptureEngine: NSObject, ObservableObject {
             }
             return
         }
-        zoomFactor = zoomController.factor
-        if let note = zoomController.fallbackNote {
+        // PERBAIKAN 13 Des 2026 (tombol tidak responsif): @Published
+        // menembak walau nilai identik — jangan publish ulang.
+        if zoomFactor != zoomController.factor {
+            zoomFactor = zoomController.factor
+        }
+        if let note = zoomController.fallbackNote, toastMessage != note {
             toastMessage = note
         }
     }

@@ -53,6 +53,21 @@ final class BokehEngine: NSObject, ObservableObject {
     /// Jumlah pergantian lensa yang berhasil mempertahankan face tracking
     /// (M3 — lihat noteLensSwitch). Dipublikasi untuk diagnostik.
     @Published private(set) var preservedLensSwitches: Int = 0
+    /// Sisi panjang mask ASLI dari Vision (px) — BUKAN sisi input
+    /// segmentasi. PERBAIKAN 13 Des 2026 (blur terasa sama): qualityLevel
+    /// .fast mengembalikan mask jauh lebih kecil dari input (laporan
+    /// umum ±256 px sisi panjang) walau panel menulis "segmentasi 720p",
+    /// jadi angka inilah yang menentukan ketajaman tepi sebenarnya.
+    /// Nil = belum ada frame tersegmentasi.
+    @Published private(set) var maskLongSide: Int?
+    /// QualityLevel Vision frame terakhir: "balanced" / "fast" / "-".
+    @Published private(set) var segmentationQuality: String = "-"
+    /// Jalur komposit frame terakhir: "normalized" (anti-halo),
+    /// "fallback" (blur latar cara lama), "tanpa-blur" (f/16).
+    /// Fallback tidak boleh diam-diam — nilai ini membuktikannya.
+    @Published private(set) var compositePath: String = "-"
+    /// Mesin efektif frame terakhir: "ai" / "lite".
+    @Published private(set) var activeEngine: String = "-"
     /// True saat pergantian lensa sedang berlangsung: resetMeasurement()
     /// TIDAK boleh menghapus faceRects selama flag ini nyala (M3).
     private var preserveFacesAcrossLensSwitch = false
@@ -66,6 +81,8 @@ final class BokehEngine: NSObject, ObservableObject {
     private var lastPublishedFPS: Double?
     private var lastPublishedError: String?
     private var lastPublishedFaceRects: [CGRect] = []
+    /// Cache diagnostik terakhir (gate publish — pola v7 yang sama).
+    private var lastPublishedDiagnostics: String?
 
     // MARK: - Tuning adaptif (angka awal — WAJIB divalidasi di perangkat)
 
@@ -88,10 +105,14 @@ final class BokehEngine: NSObject, ObservableObject {
     private var resetRequested = true
     private let resetLock = NSLock()
     private var initialLongSide = 960
-    /// Mask frame sebelumnya (sudah dihaluskan temporal) untuk meredam
-    /// flicker tepi. Hanya disentuh dari antrean pemrosesan.
-    /// PERBAIKAN 13 Des 2026 (rapikan tepi blur).
-    private var previousMaskBuffer: CVPixelBuffer?
+    /// Buffer mask MENTAH frame sebelumnya untuk smoothing temporal
+    /// 70/30 di graf CIImage. Hanya disentuh dari antrean pemrosesan.
+    /// PERBAIKAN 13 Des 2026 (blur terasa sama): versi v10 me-render
+    /// mask hasil smoothing ke pixel buffer baru TIAP frame (render
+    /// sinkron + alokasi tanpa pool = stall antrean); sekarang cukup
+    /// menahan buffer mentah Vision frame lalu — kedalaman graf tetap
+    /// konstan karena daunnya selalu mask mentah, bukan hasil dissolve.
+    private var previousRawMaskBuffer: CVPixelBuffer?
 
     // MARK: - Aperture → blur
 
@@ -130,7 +151,8 @@ final class BokehEngine: NSObject, ObservableObject {
             // PERBAIKAN 13 Des 2026 (rapikan tepi blur): masuk mode /
             // ganti mesin = adegan baru, riwayat mask dibuang supaya
             // tidak ada ghost dari frame sesi sebelumnya.
-            previousMaskBuffer = nil
+            previousRawMaskBuffer = nil
+            lastPublishedDiagnostics = nil
             publish(longSide: currentLongSide, degraded: false, fps: nil)
         }
 
@@ -156,14 +178,32 @@ final class BokehEngine: NSObject, ObservableObject {
         let radius = Self.blurRadius(forAperture: apertureF)
         if radius < 0.75 {
             maybeDetectFaces(in: smallBuffer, enabled: faceTrackingEnabled)
+            publishDiagnostics(
+                maskLongSide: nil, quality: "-", path: "tanpa-blur",
+                engine: engine
+            )
             publishError(nil)
             return source
         }
 
         // 2. Person segmentation (Vision). Gambar sudah terorientasi,
         //    jadi handler memakai orientasi .up.
+        // PERBAIKAN 13 Des 2026 (blur terasa sama di v10): versi lama
+        // memakai .fast untuk SEMUA frame Lite dan untuk AI begitu tier
+        // turun ke 720. Mask .fast jauh lebih kecil dari inputnya
+        // (±256 px sisi panjang menurut laporan umum), jadi di frame
+        // 1080×1920 satu piksel mask ≈ 7,5 px — feather 1–3,8 px dan
+        // anti-halo v10 bekerja DI BAWAH satu piksel mask, tidak
+        // mungkin terlihat, walau FPS penuh 30 dan panel menulis
+        // "segmentasi 720p". Sekarang .balanced adalah bawaan di tier
+        // ≥540 untuk kedua mesin (mask mengikuti ukuran input, jauh
+        // lebih rapat); .fast hanya anak tangga terakhir (360) bila
+        // adaptasi FPS benar-benar memaksa turun. Biaya .balanced
+        // dibayar dari penghematan komposit di bawah (latar seperempat
+        // resolusi, tanpa render mask sinkron).
+        let useBalanced = currentLongSide >= 540
         let request = VNGeneratePersonSegmentationRequest()
-        request.qualityLevel = engine == .ai && currentLongSide > 720 ? .balanced : .fast
+        request.qualityLevel = useBalanced ? .balanced : .fast
         let handler = VNImageRequestHandler(
             cvPixelBuffer: smallBuffer,
             orientation: .up,
@@ -190,19 +230,30 @@ final class BokehEngine: NSObject, ObservableObject {
         // latar dengan normalized convolution (subjek di-nol-kan
         // sebelum blur) + feather mask. Disiplin extent 10 Des 2026
         // (crop semua blur, jangan extent tak berhingga) dijaga di
-        // dalam compositeBokeh. Blur tetap di setengah resolusi supaya
-        // iPhone 12 tidak kewalahan — latar blur tidak butuh tajam.
+        // dalam compositeBokeh. Mask dirapikan di setengah resolusi,
+        // latar blur dihitung di seperempat resolusi supaya iPhone 12
+        // tidak kewalahan — latar blur tidak butuh tajam.
         let rawMask = CIImage(cvPixelBuffer: observation.pixelBuffer)
-        let mask = temporallySmoothedMask(rawMask)
-        let blended = Self.compositeBokeh(
+        let mask = temporallySmoothedMask(
+            rawMask, retaining: observation.pixelBuffer
+        )
+        let composite = Self.compositeBokeh(
             source: source,
             mask: mask,
             radius: radius,
-            blurScale: 0.5,
-            featherSigma: Self.featherSigma(
-                forRadius: radius, longSide: currentLongSide
-            )
+            maskScale: 0.5,
+            backgroundScale: 0.25
         )
+        publishDiagnostics(
+            maskLongSide: max(
+                CVPixelBufferGetWidth(observation.pixelBuffer),
+                CVPixelBufferGetHeight(observation.pixelBuffer)
+            ),
+            quality: useBalanced ? "balanced" : "fast",
+            path: composite.path.rawValue,
+            engine: engine
+        )
+        let blended = composite.image
 
         // 4. Face tracking (di-throttle: maks 1x per 250 ms, antrean sama).
         maybeDetectFaces(in: smallBuffer, enabled: faceTrackingEnabled)
@@ -229,18 +280,21 @@ final class BokehEngine: NSObject, ObservableObject {
             return image
         }
         let rawMask = CIImage(cvPixelBuffer: observation.pixelBuffer)
-        // PERBAIKAN 13 Des 2026 (rapikan tepi blur): komposit tepi rapi
-        // yang sama dengan video (normalized convolution + feather,
-        // disiplin crop extent 10 Des 2026 di dalam compositeBokeh),
-        // tapi blurScale 1 — foto sekali jalan, kualitas penuh. Tanpa
+        // PERBAIKAN 13 Des 2026 (rapikan tepi blur + blur terasa sama):
+        // komposit yang sama dengan video (normalized convolution +
+        // feather mengikuti ukuran mask asli + penyusutan gamma tepi,
+        // disiplin crop extent 10 Des 2026 di dalam compositeBokeh).
+        // Mask diolah di resolusi penuh (foto sekali jalan), latar blur
+        // tetap seperempat resolusi — latar blur tidak butuh tajam dan
+        // gaussian sigma besar di 12 MP hanya membuang waktu. Tanpa
         // smoothing temporal: satu gambar, tidak ada frame sebelumnya.
         return Self.compositeBokeh(
             source: image,
             mask: rawMask,
             radius: radius,
-            blurScale: 1,
-            featherSigma: Self.featherSigma(forRadius: radius, longSide: 960)
-        )
+            maskScale: 1,
+            backgroundScale: 0.25
+        ).image
     }
 
     /// Minta reset pengukuran (dipanggil saat masuk mode Cinematic /
@@ -295,32 +349,32 @@ final class BokehEngine: NSObject, ObservableObject {
         detectFaces(in: pixelBuffer)
     }
 
-    /// Haluskan mask antar-frame: 70% frame ini + 30% hasil frame
-    /// sebelumnya. Meredam shimmer/flicker tepi (rambut, bahu) tanpa
-    /// ghosting berarti saat subjek bergerak. Hasil dirender ke pixel
-    /// buffer supaya rantai CIImage tidak menumpuk antar-frame; beda
-    /// ukuran mask (ganti tier/orientasi) = riwayat dibuang.
-    /// PERBAIKAN 13 Des 2026 (rapikan tepi blur).
-    private func temporallySmoothedMask(_ rawMask: CIImage) -> CIImage {
-        var smoothed = rawMask
-        if let previousMaskBuffer {
-            let previous = CIImage(cvPixelBuffer: previousMaskBuffer)
-            if previous.extent.size == rawMask.extent.size,
-               let dissolve = CIFilter(name: "CIDissolveTransition") {
-                dissolve.setValue(previous, forKey: kCIInputImageKey)
-                dissolve.setValue(rawMask, forKey: "inputTargetImage")
-                dissolve.setValue(NSNumber(value: 0.7), forKey: "inputTime")
-                if let output = dissolve.outputImage {
-                    smoothed = output.cropped(to: rawMask.extent)
-                }
-            }
+    /// Haluskan mask antar-frame: 70% mask mentah frame ini + 30% mask
+    /// mentah frame sebelumnya, sebagai simpul dissolve di graf CIImage.
+    /// Meredam shimmer/flicker tepi (rambut, bahu) tanpa ghosting
+    /// berarti saat subjek bergerak. Beda ukuran mask (ganti
+    /// tier/qualityLevel/orientasi) = riwayat dibuang.
+    /// PERBAIKAN 13 Des 2026 (blur terasa sama): v10 me-render hasil
+    /// smoothing ke pixel buffer baru tiap frame — render sinkron yang
+    /// men-stall antrean pemrosesan + alokasi tanpa pool, untuk mask
+    /// sekecil ±256 px. Sekarang buffer mentah Vision ditahan apa
+    /// adanya (`retaining`); graf tidak menumpuk karena daun dissolve
+    /// selalu dua mask mentah, bukan hasil dissolve sebelumnya.
+    private func temporallySmoothedMask(
+        _ rawMask: CIImage, retaining rawBuffer: CVPixelBuffer
+    ) -> CIImage {
+        defer { previousRawMaskBuffer = rawBuffer }
+        guard let previousRawMaskBuffer else { return rawMask }
+        let previous = CIImage(cvPixelBuffer: previousRawMaskBuffer)
+        guard previous.extent.size == rawMask.extent.size,
+              let dissolve = CIFilter(name: "CIDissolveTransition") else {
+            return rawMask
         }
-        if let buffer = renderToPixelBuffer(smoothed) {
-            previousMaskBuffer = buffer
-            return CIImage(cvPixelBuffer: buffer)
-        }
-        previousMaskBuffer = nil
-        return rawMask
+        dissolve.setValue(previous, forKey: kCIInputImageKey)
+        dissolve.setValue(rawMask, forKey: "inputTargetImage")
+        dissolve.setValue(NSNumber(value: 0.7), forKey: "inputTime")
+        guard let output = dissolve.outputImage else { return rawMask }
+        return output.cropped(to: rawMask.extent)
     }
 
     private func detectFaces(in pixelBuffer: CVPixelBuffer) {
@@ -346,10 +400,20 @@ final class BokehEngine: NSObject, ObservableObject {
             )
         }
         // PERBAIKAN 11 Des 2026 (v6 "semua menu tidak bisa ditekan"):
-        // detectFaces jalan tiap 150 ms — hanya hop ke MainActor bila
-        // kotak wajahnya benar-benar berubah (termasuk kosong → ada).
-        guard rects != lastPublishedFaceRects else { return }
-        lastPublishedFaceRects = rects
+        // detectFaces jalan berkala — hanya hop ke MainActor bila kotak
+        // wajah berubah. PERBAIKAN 13 Des 2026: gate kesamaan persis
+        // hampir tak pernah menahan (koordinat Vision bergetar di
+        // desimal kecil) — bandingkan terkuantisasi 0,002 (≈0,8 pt).
+        let quantized = rects.map {
+            CGRect(
+                x: ($0.minX / 0.002).rounded(),
+                y: ($0.minY / 0.002).rounded(),
+                width: ($0.width / 0.002).rounded(),
+                height: ($0.height / 0.002).rounded()
+            )
+        }
+        guard quantized != lastPublishedFaceRects else { return }
+        lastPublishedFaceRects = quantized
         let box = WeakBokeh(engine: self)
         Task { @MainActor in
             box.engine?.faceRects = rects
@@ -358,88 +422,160 @@ final class BokehEngine: NSObject, ObservableObject {
 
     // MARK: - Komposit
 
-    /// Komposit bokeh dengan tepi rapi. PERBAIKAN 13 Des 2026
-    /// (rapikan tepi blur — keluhan xel "blurnya kurang sempurna"):
+    /// Jalur komposit yang benar-benar dipakai satu frame — dipublikasi
+    /// ke diagnostik supaya fallback tidak diam-diam.
+    /// PERBAIKAN 13 Des 2026 (blur terasa sama).
+    enum CompositePath: String, Sendable {
+        case normalized
+        case fallback
+    }
+
+    /// Komposit bokeh dengan tepi rapi.
     ///
-    /// Cara lama mem-blur gambar utuh (termasuk subjek) untuk latar,
-    /// jadi warna subjek bocor menyebar ke latar di sekitar tepi =
-    /// halo/fringe terang mengelilingi subjek. Di sini latar dihitung
-    /// dengan normalized convolution: subjek di-nol-kan dulu sebelum
-    /// blur (source × (1−mask)), lalu hasilnya dibagi blur (1−mask)
-    /// untuk renormalisasi — warna latar di dekat tepi diekstrapolasi
-    /// dari latar asli, bukan dari subjek. CIDivideBlendMode =
-    /// background ÷ input, jadi background=numerator, input=denominator.
+    /// PERBAIKAN 13 Des 2026 (rapikan tepi blur): latar dihitung dengan
+    /// normalized convolution — subjek di-nol-kan dulu sebelum blur
+    /// (source × (1−mask)), hasilnya dibagi blur (1−mask) untuk
+    /// renormalisasi — jadi warna latar di dekat tepi diekstrapolasi
+    /// dari latar asli, bukan bocoran warna subjek (halo cara lama).
+    /// CIDivideBlendMode = background ÷ input, jadi
+    /// background=numerator, input=denominator.
     ///
-    /// Mask juga di-feather (gaussian kecil) supaya transisi tajam→blur
-    /// tidak berupa pita potongan keras, apalagi saat mask tier rendah
-    /// di-upscale 3–5x. Semua kerja berat di resolusi blurScale
-    /// (video 0,5x; foto 1x) — latar blur tidak butuh resolusi penuh.
+    /// PERBAIKAN 13 Des 2026 (blur terasa sama di v10): tiga perubahan
+    /// supaya perbaikan tepi benar-benar terlihat di tier yang tercapai:
+    /// 1. Feather dihitung dari ukuran mask ASLI (satu piksel mask di
+    ///    frame penuh), bukan dari label tier input — mask .fast
+    ///    ±256 px membuat feather lama (≤3,8 px) di bawah satu piksel
+    ///    mask (±7,5 px), jadi tidak ada bedanya secara visual.
+    /// 2. Mask disusutkan dengan gamma 1,7 setelah feather: nilai
+    ///    transisi <1 ditekan, pusat transisi bergeser masuk ±separuh
+    ///    ramp upscale — fringe piksel tajam berwarna latar di sekeliling
+    ///    subjek ikut ter-blur, tepi terlihat bersih seperti potret
+    ///    bawaan. Interior subjek (mask=1) dan latar (0) tidak berubah.
+    /// 3. Kerja dipisah dua skala: perapian mask di `maskScale`
+    ///    (video 0,5 = 540×960), latar normalized-convolution di
+    ///    `backgroundScale` (0,25 = 270×480) — dua gaussian sigma besar
+    ///    + divide di seperempat piksel dari v10 (yang semuanya di
+    ///    0,5), menghemat GPU untuk membayar segmentasi .balanced.
+    ///    Latar yang sudah blur sigma ±25 px tidak kehilangan apa pun
+    ///    di 270×480 lalu di-upscale.
+    ///
+    /// Bila filter normalized tidak tersedia / output nil, jatuh ke
+    /// blur latar cara lama TETAPI tetap dengan mask yang dirapikan,
+    /// dan jalurnya dilaporkan lewat CompositePath — tidak pernah
+    /// mengembalikan frame mentah tanpa blur secara diam-diam (versi
+    /// lama mengembalikan `source` pada output nil).
     ///
     /// Disiplin extent 10 Des 2026 tetap dijaga: setiap blur di-crop
     /// kembali, hasil akhir di-crop ke extent sumber — tidak ada
     /// extent tak berhingga yang sampai ke preview (layar hitam).
+    /// Transform mask/latar memperhitungkan origin extent sumber
+    /// (hasil `oriented` bisa berorigin bukan nol), bukan mengasumsi
+    /// semua gambar mulai di (0,0).
     nonisolated static func compositeBokeh(
         source: CIImage,
         mask: CIImage,
         radius: CGFloat,
-        blurScale: CGFloat,
-        featherSigma: CGFloat
-    ) -> CIImage {
-        let sourceWork = source.transformed(
-            by: CGAffineTransform(scaleX: blurScale, y: blurScale)
+        maskScale: CGFloat,
+        backgroundScale: CGFloat
+    ) -> (image: CIImage, path: CompositePath) {
+        let sourceExtent = source.extent
+        let maskExtent = CGRect(
+            origin: .zero,
+            size: CGSize(
+                width: sourceExtent.width * maskScale,
+                height: sourceExtent.height * maskScale
+            )
         )
-        let workExtent = sourceWork.extent
-        // Mask ke resolusi kerja + feather.
-        let maskWork = mask
-            .transformed(by: CGAffineTransform(
-                scaleX: workExtent.width / mask.extent.width,
-                y: workExtent.height / mask.extent.height
-            ))
+        let backgroundExtent = CGRect(
+            origin: .zero,
+            size: CGSize(
+                width: sourceExtent.width * backgroundScale,
+                height: sourceExtent.height * backgroundScale
+            )
+        )
+
+        // 1. Rapikan mask di maskScale: upscale → feather → gamma shrink.
+        let feather = featherSigma(
+            radius: radius,
+            maskLongSide: max(mask.extent.width, mask.extent.height),
+            sourceLongSide: max(sourceExtent.width, sourceExtent.height)
+        )
+        var maskWork = mask
+            .transformed(by: Self.transform(from: mask.extent, to: maskExtent))
             .clampedToExtent()
-            .applyingGaussianBlur(sigma: Double(featherSigma * blurScale))
-            .cropped(to: workExtent)
-        let upscale = CGAffineTransform(
-            scaleX: 1 / blurScale, y: 1 / blurScale
-        )
-        let featherMask = maskWork.transformed(by: upscale)
-            .cropped(to: source.extent)
-        let sigma = Double(radius * blurScale)
+            .applyingGaussianBlur(sigma: Double(feather * maskScale))
+            .cropped(to: maskExtent)
+        if let gamma = CIFilter(name: "CIGammaAdjust") {
+            gamma.setValue(maskWork, forKey: kCIInputImageKey)
+            gamma.setValue(NSNumber(value: 1.7), forKey: "inputPower")
+            if let shrunk = gamma.outputImage {
+                maskWork = shrunk.cropped(to: maskExtent)
+            }
+        }
+        let blendMask = maskWork
+            .transformed(by: Self.transform(from: maskExtent, to: sourceExtent))
+            .cropped(to: sourceExtent)
+
+        // 2. Latar di backgroundScale.
+        let sourceBackground = source
+            .transformed(by: Self.transform(
+                from: sourceExtent, to: backgroundExtent
+            ))
+            .cropped(to: backgroundExtent)
+        let sigma = Double(radius * backgroundScale)
+
+        func fallbackBackground() -> CIImage {
+            sourceBackground.clampedToExtent()
+                .applyingGaussianBlur(sigma: sigma)
+                .cropped(to: backgroundExtent)
+                .transformed(by: Self.transform(
+                    from: backgroundExtent, to: sourceExtent
+                ))
+                .cropped(to: sourceExtent)
+        }
+        func finish(_ background: CIImage, _ path: CompositePath)
+            -> (image: CIImage, path: CompositePath) {
+            (
+                blendForeground(
+                    source, background: background, mask: blendMask
+                ).cropped(to: sourceExtent),
+                path
+            )
+        }
 
         guard let invert = CIFilter(name: "CIColorInvert"),
               let multiply = CIFilter(name: "CIMultiplyCompositing"),
               let clamp = CIFilter(name: "CIColorClamp"),
               let divide = CIFilter(name: "CIDivideBlendMode") else {
-            // Fallback cara lama bila filter tidak tersedia (tidak
-            // terjadi di iOS 17) — latar blur biasa + mask feather.
-            let background = sourceWork.clampedToExtent()
-                .applyingGaussianBlur(sigma: sigma)
-                .cropped(to: workExtent)
-                .transformed(by: upscale)
-                .cropped(to: source.extent)
-            return blendForeground(
-                source, background: background, mask: featherMask
-            ).cropped(to: source.extent)
+            return finish(fallbackBackground(), .fallback)
         }
 
-        invert.setValue(maskWork, forKey: kCIInputImageKey)
-        guard let invMask = invert.outputImage?.cropped(to: workExtent) else {
-            return source
+        let maskBackground = maskWork
+            .transformed(by: Self.transform(
+                from: maskExtent, to: backgroundExtent
+            ))
+            .cropped(to: backgroundExtent)
+        invert.setValue(maskBackground, forKey: kCIInputImageKey)
+        guard let invMask = invert.outputImage?
+            .cropped(to: backgroundExtent) else {
+            return finish(fallbackBackground(), .fallback)
         }
-        multiply.setValue(sourceWork, forKey: kCIInputImageKey)
+        multiply.setValue(sourceBackground, forKey: kCIInputImageKey)
         multiply.setValue(invMask, forKey: "inputBackgroundImage")
-        guard let weighted = multiply.outputImage?.cropped(to: workExtent) else {
-            return source
+        guard let weighted = multiply.outputImage?
+            .cropped(to: backgroundExtent) else {
+            return finish(fallbackBackground(), .fallback)
         }
         let numerator = weighted.clampedToExtent()
             .applyingGaussianBlur(sigma: sigma)
-            .cropped(to: workExtent)
+            .cropped(to: backgroundExtent)
         // Denominator di-clamp dari bawah: jauh di dalam subjek nilainya
         // →0 dan pembagian meledak; area itu tertutup mask=1 di blend
         // akhir, clamp hanya mencegah noise/NaN bocor ke zona transisi.
         clamp.setValue(
             invMask.clampedToExtent()
                 .applyingGaussianBlur(sigma: sigma)
-                .cropped(to: workExtent),
+                .cropped(to: backgroundExtent),
             forKey: kCIInputImageKey
         )
         clamp.setValue(
@@ -450,32 +586,59 @@ final class BokehEngine: NSObject, ObservableObject {
             CIVector(x: 1, y: 1, z: 1, w: 1),
             forKey: "inputMaxComponents"
         )
-        guard let denominator = clamp.outputImage?.cropped(to: workExtent) else {
-            return source
+        guard let denominator = clamp.outputImage?
+            .cropped(to: backgroundExtent) else {
+            return finish(fallbackBackground(), .fallback)
         }
         divide.setValue(denominator, forKey: kCIInputImageKey)
         divide.setValue(numerator, forKey: "inputBackgroundImage")
-        guard let backgroundWork = divide.outputImage?.cropped(to: workExtent) else {
-            return source
+        guard let backgroundWork = divide.outputImage?
+            .cropped(to: backgroundExtent) else {
+            return finish(fallbackBackground(), .fallback)
         }
-        let background = backgroundWork.transformed(by: upscale)
-            .cropped(to: source.extent)
-        return blendForeground(
-            source, background: background, mask: featherMask
-        ).cropped(to: source.extent)
+        let background = backgroundWork
+            .transformed(by: Self.transform(
+                from: backgroundExtent, to: sourceExtent
+            ))
+            .cropped(to: sourceExtent)
+        return finish(background, .normalized)
     }
 
-    /// Lebar feather mask (sigma, px resolusi penuh): mengikuti radius
-    /// blur (bukaan besar = transisi lebih lebar, seperti DOF asli),
-    /// dibatasi 1–3 px, dan sedikit dilebarkan di tier segmentasi
-    /// rendah supaya upscale mask 3–5x tidak terlihat kotak-kotak.
-    /// PERBAIKAN 13 Des 2026 (rapikan tepi blur).
+    /// Lebar feather mask (sigma, px resolusi penuh), dihitung dari
+    /// ukuran mask ASLI: satu piksel mask membentang
+    /// `sourceLongSide / maskLongSide` px di frame penuh (±7,5 px
+    /// untuk mask .fast 256 di frame 1920; ±2–2,7 px untuk mask
+    /// .balanced 720–960). Feather ±0,32 piksel mask menghaluskan ramp
+    /// upscale tanpa melebarkan transisi jauh melampaui ramp itu
+    /// sendiri; dibatasi 1,2–3,5 px dan diskala ringan mengikuti
+    /// radius blur (bukaan kecil = transisi lebih sempit).
+    /// PERBAIKAN 13 Des 2026 (blur terasa sama): versi lama menurunkan
+    /// feather dari label tier input, yang tidak ada hubungannya dengan
+    /// ukuran mask .fast yang sebenarnya diterima.
     nonisolated static func featherSigma(
-        forRadius radius: CGFloat, longSide: Int
+        radius: CGFloat,
+        maskLongSide: CGFloat,
+        sourceLongSide: CGFloat
     ) -> CGFloat {
-        let base = min(max(radius * 0.1, 1.0), 3.0)
-        let tierFactor = min(1.5, 960 / CGFloat(max(longSide, 1)))
-        return base * tierFactor
+        let maskPixel = sourceLongSide / max(maskLongSide, 1)
+        let base = min(max(maskPixel * 0.32, 1.2), 3.5)
+        let radiusFactor = min(max(radius / 28, 0.45), 1)
+        return base * (0.6 + 0.4 * radiusFactor)
+    }
+
+    /// Transform afin yang memetakan rect `from` tepat ke rect `to`
+    /// (skala + translasi origin) — mask/latar hasil olahan selalu
+    /// sejajar extent sumber walau origin-nya bukan nol.
+    nonisolated static func transform(
+        from: CGRect, to: CGRect
+    ) -> CGAffineTransform {
+        let scaleX = to.width / max(from.width, 1)
+        let scaleY = to.height / max(from.height, 1)
+        return CGAffineTransform(scaleX: scaleX, y: scaleY)
+            .concatenating(CGAffineTransform(
+                translationX: to.origin.x - from.origin.x * scaleX,
+                y: to.origin.y - from.origin.y * scaleY
+            ))
     }
 
     /// CIBlendWithMask: mask putih = foreground (subjek) tajam,
@@ -513,8 +676,16 @@ final class BokehEngine: NSObject, ObservableObject {
         if fps < Self.targetFPS {
             aboveRecoverSince = nil
             if belowTargetSince == nil { belowTargetSince = now }
+            // PERBAIKAN 13 Des 2026 (blur terasa sama): anak tangga
+            // 540→360 menyeberangi jurang kualitas .balanced→.fast
+            // (mask menyusut dari ±540 ke ±256 px — beda tepi paling
+            // besar di seluruh tangga), jadi penurunan itu ditahan
+            // lebih lama (4 dtk di bawah target) daripada penurunan
+            // biasa (1,5 dtk): kualitas tepi diprioritaskan di atas
+            // resolusi input, FPS sesaat di bawah 24 diterima.
+            let dwell: TimeInterval = currentLongSide == 540 ? 4.0 : 1.5
             if let since = belowTargetSince,
-               now.timeIntervalSince(since) > 1.5,
+               now.timeIntervalSince(since) > dwell,
                index + 1 < steps.count {
                 currentLongSide = steps[index + 1]
                 belowTargetSince = nil
@@ -573,13 +744,35 @@ final class BokehEngine: NSObject, ObservableObject {
     private func publishFPS(_ fps: Double) {
         // PERBAIKAN 11 Des 2026 (v6 "semua menu tidak bisa ditekan"):
         // dipanggil tiap frame — hanya hop ke MainActor bila fps berubah
-        // ≥0,5 (panel Cinematic menampilkan 1 desimal, jadi selisih ini
-        // tidak terlihat).
-        if let lastPublishedFPS, abs(fps - lastPublishedFPS) < 0.5 { return }
+        // berarti. PERBAIKAN 13 Des 2026: gate 0,5 → 1,0 (panel
+        // menampilkan %.0f, selisih <1 tidak terlihat).
+        if let lastPublishedFPS, abs(fps - lastPublishedFPS) < 1.0 { return }
         lastPublishedFPS = fps
         let box = WeakBokeh(engine: self)
         Task { @MainActor in
             box.engine?.measuredFPS = fps
+        }
+    }
+
+    /// Publikasikan diagnostik bokeh (ukuran mask asli, qualityLevel,
+    /// jalur komposit, mesin) — hanya hop MainActor bila gabungannya
+    /// berubah (gate v7; nilai ini stabil antar-frame).
+    /// PERBAIKAN 13 Des 2026 (blur terasa sama).
+    private func publishDiagnostics(
+        maskLongSide: Int?, quality: String, path: String,
+        engine: EngineTier
+    ) {
+        let engineLabel = engine.rawValue
+        let key = "\(maskLongSide ?? -1)|\(quality)|\(path)|\(engineLabel)"
+        guard key != lastPublishedDiagnostics else { return }
+        lastPublishedDiagnostics = key
+        let box = WeakBokeh(engine: self)
+        Task { @MainActor in
+            guard let engine = box.engine else { return }
+            engine.maskLongSide = maskLongSide
+            engine.segmentationQuality = quality
+            engine.compositePath = path
+            engine.activeEngine = engineLabel
         }
     }
 

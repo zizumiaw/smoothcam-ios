@@ -175,12 +175,17 @@ final class StabilizationEngine: ObservableObject {
         let pitch = atan2(gz, hypot(gx, gy)) * 180 / .pi
         let thetaDeadbanded = abs(theta) < Self.levelDeadbandDegrees ? 0 : theta
 
-        // Gate publikasi ≥0,1° (v7): @Published gyro 100 Hz pernah
-        // melumpuhkan seluruh tap CameraView.
-        if abs(Self.wrapDegrees(thetaDeadbanded - rollDegrees)) >= 0.1 {
+        // Gate publikasi (v7 ≥0,1°; diperketat 13 Des 2026 tombol
+        // tidak responsif): pitch tidak digambar UI mana pun, gate
+        // 0,1° menginvalidasi view 5–20x/dtk tanpa efek visual.
+        // Hardware: roll hanya untuk leveler (label derajat bulat,
+        // garis terkuantisasi 0,25°) — gate 0,25° cukup.
+        // publishRotation tetap gate 0,1° untuk kehalusan Horizon.
+        let rollGate = mode == .hardware ? 0.25 : 0.1
+        if abs(Self.wrapDegrees(thetaDeadbanded - rollDegrees)) >= rollGate {
             rollDegrees = thetaDeadbanded
         }
-        if abs(pitch - pitchDegrees) >= 0.1 { pitchDegrees = pitch }
+        if abs(pitch - pitchDegrees) >= 0.5 { pitchDegrees = pitch }
         let level = thetaDeadbanded == 0
         if level != isLevel { isLevel = level }
 

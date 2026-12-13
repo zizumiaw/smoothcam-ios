@@ -59,6 +59,19 @@ struct VideoPipelineStats: Equatable {
     var degradationLevel: VideoRecordingPipeline.DegradationLevel = .full
     /// Alasan fallback/gagal, bila ada (ditampilkan di UI, bukan disembunyi).
     var fallbackReason: String?
+    // PERBAIKAN 13 Des 2026 (sudut hitam Horizon Lock, diagnostik):
+    // geometri frame terakhir yang ditulis writer — untuk layar
+    // Diagnostik membuktikan jalur fit mana yang benar-benar jalan.
+    /// Mode fit terakhir: "identity" / "aspectFill" / "bboxNoShrink".
+    var lastFitMode: String = "-"
+    /// Extent frame masuk terakhir (sebelum fit), piksel.
+    var lastExtentWidth: Double = 0
+    var lastExtentHeight: Double = 0
+    /// Skala yang diterapkan fit terakhir (1 = tanpa skala).
+    var lastFitScale: Double = 1
+    /// Ukuran writer (rect render), piksel.
+    var videoWidth: Double = 0
+    var videoHeight: Double = 0
 }
 
 /// Pembungkus Sendable untuk nilai callback — membawa closure non-Sendable
@@ -440,9 +453,8 @@ final class VideoRecordingPipeline: NSObject {
         return 8_000_000
     }
 
-    /// Fit frame ke ukuran writer (scale-to-fill + center-crop). Bila
-    /// ukuran sudah sama DAN origin nol, kembalikan apa adanya (nol
-    /// biaya).
+    /// Fit frame ke ukuran writer. Bila ukuran sudah sama DAN origin
+    /// nol, kembalikan apa adanya (nol biaya).
     ///
     /// PERBAIKAN 13 Des 2026 (sudut hitam Horizon Lock): guard lama
     /// hanya membandingkan ukuran — frame seukuran writer tetapi
@@ -450,17 +462,59 @@ final class VideoRecordingPipeline: NSObject {
     /// dan region render-nya bergeser/mengecil. Sekarang origin bukan
     /// nol dinormalisasi ke origin-nol, dan jalur fit umum di bawah
     /// juga selalu menghasilkan extent rect writer origin-nol.
+    ///
+    /// PERBAIKAN 13 Des 2026 (sudut hitam MASIH ADA di v10 — penegakan
+    /// di titik render terakhir): pengukuran video rekaman v10 xel
+    /// menunjukkan skala konten efektif persis model lama
+    /// max(W/Wbbox, H/Hbbox) (selisih ≤0,01 di 8 titik θ=21–161°),
+    /// artinya extent yang sampai ke sini masih bounding box hasil
+    /// rotasi dan scale-to-fill di bawah MENGECILKAN konten,
+    /// membatalkan skala penutup sudut processor persis sebesar
+    /// faktor fit-nya. Jadi fit TIDAK BOLEH mengecilkan extent yang
+    /// aspeknya tidak sama dengan aspek writer: extent begitu adalah
+    /// bbox rotasi (konten di dalamnya sudah diskala penutup sudut
+    /// ≥1× mengelilingi tengahnya), bukan frame utuh beresolusi lain.
+    /// Untuk extent itu: pusatkan tengah extent ke tengah writer
+    /// TANPA skala turun (skala ≥1 hanya bila extent lebih kecil dari
+    /// writer di suatu sisi, mis. frame landscape), lalu crop ke
+    /// rect writer — konten tetap pada skala penutupnya dan menutup
+    /// keempat sudut frame. Scale-to-fill biasa hanya untuk extent
+    /// se-aspek writer (beda resolusi murni, mis. frame 4K → writer
+    /// 1080p), yang memang harus diskala uniform dan tetap menutup.
     private func fitToVideoSize(_ image: CIImage) -> CIImage {
         let extent = image.extent
+        stats.lastExtentWidth = Double(extent.width)
+        stats.lastExtentHeight = Double(extent.height)
+        stats.videoWidth = Double(videoSize.width)
+        stats.videoHeight = Double(videoSize.height)
         if extent.width == videoSize.width, extent.height == videoSize.height {
+            stats.lastFitMode = "identity"
+            stats.lastFitScale = 1
             guard extent.origin != .zero else { return image }
             return image.transformed(by: CGAffineTransform(
                 translationX: -extent.origin.x, y: -extent.origin.y
             )).cropped(to: CGRect(origin: .zero, size: videoSize))
         }
-        let scale = max(
-            videoSize.width / extent.width, videoSize.height / extent.height
-        )
+        let extentAspect = extent.width / extent.height
+        let videoAspect = videoSize.width / videoSize.height
+        let scale: CGFloat
+        if abs(extentAspect - videoAspect) <= 0.01 * videoAspect {
+            // Beda resolusi murni: scale-to-fill uniform, tetap menutup.
+            stats.lastFitMode = "aspectFill"
+            scale = max(
+                videoSize.width / extent.width, videoSize.height / extent.height
+            )
+        } else {
+            // Bbox rotasi bocor ke pipeline: JANGAN mengecilkan —
+            // itu yang membatalkan skala penutup sudut (lihat atas).
+            stats.lastFitMode = "bboxNoShrink"
+            scale = max(
+                1,
+                videoSize.width / extent.width,
+                videoSize.height / extent.height
+            )
+        }
+        stats.lastFitScale = Double(scale)
         let scaled = image.transformed(by: CGAffineTransform(
             translationX: -extent.midX, y: -extent.midY
         ).concatenating(CGAffineTransform(scaleX: scale, y: scale))

@@ -101,6 +101,28 @@ final class VideoFrameProcessor: NSObject, ObservableObject, AVCaptureVideoDataO
     /// PERBAIKAN 10 Des 2026 (layar hitam mode Cinematic).
     var onProcessingFailed: ((String) -> Void)?
 
+    /// Diagnostik rotasi horizon rekaman terakhir (13 Des 2026 —
+    /// sudut hitam Horizon Lock): θ koreksi visual, skala penutup
+    /// sudut yang diterapkan, ukuran frame masuk, dan extent hasil
+    /// setelah crop (harus persis ukuran frame; bila extent hasil
+    /// lebih besar, itu bbox rotasi yang bocor ke pipeline).
+    /// Dipublikasikan ter-gate (perubahan θ ≥0,1° atau extent
+    /// berubah) supaya tidak ada badai publish dari antrean frame.
+    struct HorizonDiagnostics: Equatable, Sendable {
+        var rotationDegrees: Double = 0
+        var cornerScale: Double = 1
+        var frameWidth: Double = 0
+        var frameHeight: Double = 0
+        var resultExtentWidth: Double = 0
+        var resultExtentHeight: Double = 0
+        var appliedCount: Int = 0
+    }
+    @Published private(set) var horizonDiagnostics = HorizonDiagnostics()
+    /// Nilai diagnostik terakhir yang dipublikasikan (antrean
+    /// pemrosesan saja — pembanding gate publikasi).
+    private var lastPublishedHorizon = HorizonDiagnostics()
+    private var horizonAppliedCount = 0
+
     /// Frame olahan terbaru untuk ProcessedPreviewView (MTKView).
     /// Diakses dari antrean pemrosesan + antrean draw MTKView — dilindungi lock.
     private let frameLock = NSLock()
@@ -381,8 +403,15 @@ final class VideoFrameProcessor: NSObject, ObservableObject, AVCaptureVideoDataO
                 let visualCorrection = isFrontCamera && mirrorEnabled
                     ? -recordingRotationDegrees
                     : recordingRotationDegrees
-                recordingImage = Self.applyRecordingRotation(
+                let rotated = Self.applyRecordingRotation(
                     to: recordingImage, visualCorrectionDegrees: visualCorrection
+                )
+                recordingImage = rotated.image
+                noteHorizonDiagnostics(
+                    rotationDegrees: visualCorrection,
+                    cornerScale: rotated.cornerScale,
+                    frameSize: rotated.frameSize,
+                    resultExtent: recordingImage.extent
                 )
             }
             recordingFrameHandler(
@@ -434,7 +463,7 @@ final class VideoFrameProcessor: NSObject, ObservableObject, AVCaptureVideoDataO
     /// yang dikirim ke pipeline selalu persis rect frame.
     private static func applyRecordingRotation(
         to image: CIImage, visualCorrectionDegrees: Double
-    ) -> CIImage {
+    ) -> (image: CIImage, cornerScale: Double, frameSize: CGSize) {
         let extent = image.extent
         let frameRect = CGRect(origin: .zero, size: extent.size)
         let normalized = image.transformed(by: CGAffineTransform(
@@ -451,7 +480,50 @@ final class VideoFrameProcessor: NSObject, ObservableObject, AVCaptureVideoDataO
             .concatenating(CGAffineTransform(
                 translationX: frameRect.midX, y: frameRect.midY
             ))
-        return normalized.transformed(by: transform).cropped(to: frameRect)
+        // PERBAIKAN 13 Des 2026 (sudut hitam masih ada di v10): crop
+        // eksplisit ke rect frame dipertahankan, DAN pipeline kini
+        // menolak mengecilkan extent bbox bila crop ini tidak
+        // efektif di binary yang jalan (lihat fitToVideoSize) —
+        // dua lapis, karena pengukuran video v10 membuktikan satu
+        // lapis saja tidak sampai ke hasil rekaman.
+        let result = normalized.transformed(by: transform).cropped(to: frameRect)
+        return (result, Double(cornerScale), extent.size)
+    }
+
+    /// Catat diagnostik rotasi horizon frame rekaman ini dan
+    /// publikasikan ter-gate ke MainActor (θ berubah ≥0,1°, skala
+    /// berubah, atau extent berubah) — pola WeakProcessor yang sama
+    /// seperti histogram/processingError. Antrean pemrosesan saja.
+    /// PERBAIKAN 13 Des 2026 (diagnostik sudut hitam Horizon Lock).
+    private func noteHorizonDiagnostics(
+        rotationDegrees: Double,
+        cornerScale: Double,
+        frameSize: CGSize,
+        resultExtent: CGRect
+    ) {
+        horizonAppliedCount += 1
+        let next = HorizonDiagnostics(
+            rotationDegrees: rotationDegrees,
+            cornerScale: cornerScale,
+            frameWidth: Double(frameSize.width),
+            frameHeight: Double(frameSize.height),
+            resultExtentWidth: Double(resultExtent.width),
+            resultExtentHeight: Double(resultExtent.height),
+            appliedCount: horizonAppliedCount
+        )
+        let last = lastPublishedHorizon
+        guard abs(next.rotationDegrees - last.rotationDegrees) >= 0.1
+            || abs(next.cornerScale - last.cornerScale) >= 0.001
+            || next.frameWidth != last.frameWidth
+            || next.frameHeight != last.frameHeight
+            || next.resultExtentWidth != last.resultExtentWidth
+            || next.resultExtentHeight != last.resultExtentHeight
+        else { return }
+        lastPublishedHorizon = next
+        let box = WeakProcessor(processor: self)
+        Task { @MainActor in
+            box.processor?.horizonDiagnostics = next
+        }
     }
 
     nonisolated func captureOutput(
