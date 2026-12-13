@@ -27,13 +27,119 @@
 // mendarat di detent, dan nilai akhir persis saat drag selesai. Thumb
 // + label lokal tetap mengikuti jari tiap sampel (state lokal slider,
 // bukan publish ke CameraView/engine).
+//
+// PERBAIKAN 13 Des 2026 (tombol tidak responsif v10): gate ≥1% saja
+// TIDAK cukup — sapuan drag cepat berubah >1% di TIAP sampel (~60/dtk),
+// jadi engine.setZoomFactor (lockForConfiguration + ramp) + publish
+// @Published zoomFactor tetap jalan per sampel dan menginvalidasi
+// seluruh body CameraView 60x/dtk selama drag. Lebih buruk: selama
+// jari di zona magnet detent, `tickValues.contains(snapped)` benar di
+// tiap sampel sehingga nilai yang SAMA dipublish berulang. Sekarang:
+// (1) publish nilai yang sudah sama dengan faktor aktif dilewati,
+// (2) publish drag dibatasi maks 25x/dtk (jeda 40 ms; mendarat detent
+// & nilai akhir drag tetap langsung) — ramp AVCapture menghaluskan
+// target di antaranya, thumb/label lokal tetap 60 Hz, rasa drag sama,
+// (3) ZoomSlider Equatable supaya invalidasi gyro/histogram/bokeh di
+// CameraView tidak mengevaluasi ulang subtree slider.
 
 import SwiftUI
 
-struct ZoomSlider: View {
-    /// Faktor zoom aktif (0.5–max). Setter binding diteruskan CameraView
-    /// ke CaptureEngine.setZoomFactor.
-    @Binding var factor: Double
+/// Counter laju publish slider zoom untuk layar Diagnostik (usulan
+/// instrumentasi 13 Des 2026 — tampilan diintegrasikan koordinator).
+/// Static ber-lock (pola statsLock VideoRecordingPipeline): ditulis
+/// dari handler gesture slider, dibaca DiagnosticsView, aman Swift 6
+/// dari konteks mana pun. Pola yang sama diusulkan untuk counter
+/// publish gyro/bokeh di engine masing-masing — lihat laporan
+/// diagnosis tombol tidak responsif v10.
+enum ZoomPublishStats {
+    private static let lock = NSLock()
+    // Storage di bawah hanya disentuh sambil memegang lock.
+    private nonisolated(unsafe) static var dragSampleCount = 0
+    private nonisolated(unsafe) static var publishCount = 0
+    private nonisolated(unsafe) static var windowStart = Date()
+    private nonisolated(unsafe) static var lastPublishDate: Date?
+
+    /// Sampel DragGesture.onChanged sejak reset.
+    static var dragSamples: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return dragSampleCount
+    }
+
+    /// Publish faktor ke engine sejak reset (lolos semua gate).
+    static var publishes: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return publishCount
+    }
+
+    /// Waktu publish terakhir — dipakai gate jeda drag 40 ms.
+    static var lastPublishAt: Date? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastPublishDate
+    }
+
+    static func noteDragSample() {
+        lock.lock()
+        dragSampleCount += 1
+        lock.unlock()
+    }
+
+    static func notePublish() {
+        lock.lock()
+        publishCount += 1
+        lastPublishDate = Date()
+        lock.unlock()
+    }
+
+    /// Laju rata-rata sejak reset (sampel/dtk, publish/dtk).
+    static func rates() -> (dragPerSecond: Double, publishPerSecond: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        let elapsed = max(Date().timeIntervalSince(windowStart), 0.001)
+        return (
+            Double(dragSampleCount) / elapsed,
+            Double(publishCount) / elapsed
+        )
+    }
+
+    static func reset() {
+        lock.lock()
+        dragSampleCount = 0
+        publishCount = 0
+        windowStart = Date()
+        lock.unlock()
+    }
+}
+
+struct ZoomSlider: View, Equatable {
+    // PERBAIKAN 13 Des 2026 (tombol tidak responsif v10): isolasi
+    // subtree — CameraView meng-observe 4 ObservableObject sekaligus,
+    // jadi publish gyro/histogram/bokeh mengevaluasi ulang body-nya;
+    // tanpa Equatable, slider ikut dievaluasi tiap kali (closure tidak
+    // bisa didiff otomatis SwiftUI). API diubah dari @Binding menjadi
+    // nilai + closure: dengan Binding, == tidak bermakna karena instance
+    // lama & baru sama-sama membaca nilai live engine, sehingga
+    // perubahan faktor dari luar (pindah lensa) bisa terlewat dan label
+    // basi. == hanya membandingkan input nilai; closure perilakunya
+    // stabil (menangkap engine yang sama). @State lokal (dragT,
+    // displayFactor) tetap menginvalidasi slider sendiri seperti biasa.
+    // Call site CameraView WAJIB disesuaikan + diberi `.equatable()`
+    // (kode persis dilaporkan ke koordinator).
+    static func == (lhs: ZoomSlider, rhs: ZoomSlider) -> Bool {
+        lhs.factor == rhs.factor
+            && lhs.range == rhs.range
+            && lhs.hasUltrawide == rhs.hasUltrawide
+            && lhs.curve == rhs.curve
+            && lhs.clarity == rhs.clarity
+    }
+
+    /// Faktor zoom aktif (0.5–max) dari CaptureEngine.zoomFactor.
+    var factor: Double
+    /// Publish faktor baru — diteruskan CameraView ke
+    /// CaptureEngine.setZoomFactor.
+    var onFactorChange: (Double) -> Void
     /// Rentang zoom lensa aktif (0.5x belakang / 1x depan – maks perangkat).
     var range: ClosedRange<Double>
     /// True bila ultrawide tersedia (audit S01) — label 0.5x tetap
@@ -241,6 +347,7 @@ struct ZoomSlider: View {
 
     private func handleDrag(locationX: CGFloat, width: CGFloat) {
         guard width > 0 else { return }
+        ZoomPublishStats.noteDragSample()
         let t = min(max(Double(locationX / width), 0), 1)
         let raw = curve.mapSliderToFactor(t, range: range)
         let snapped = snapToDetent(raw)
@@ -251,16 +358,30 @@ struct ZoomSlider: View {
             DSHaptics.selection()
         }
         previousDragFactor = snapped
-        displayFactor = snapped
+        // PERBAIKAN 13 Des 2026: tulis @State hanya bila berubah —
+        // penulisan nilai sama tetap menginvalidasi body slider.
+        if displayFactor != snapped { displayFactor = snapped }
         // Thumb menempel di detent selama magnet snap aktif, selain itu
         // mengikuti jari persis.
-        dragT = snapped != raw
+        let newDragT = snapped != raw
             ? curve.mapFactorToSlider(snapped, range: range)
             : t
-        // Gate publish: hanya perubahan ≥1% relatif atau mendarat di
-        // detent yang diteruskan ke engine (lihat header file).
-        if abs(log(snapped / lastPublished)) >= 0.01
-            || tickValues.contains(snapped) {
+        if dragT != newDragT { dragT = newDragT }
+        // Gate publish (lihat header file): nilai sama tidak pernah
+        // dipublish ulang (zona magnet detent dulu mempublish nilai
+        // identik tiap sampel); mendarat di detent langsung diteruskan
+        // (tepat 1.0x dari ultrawide harus memicu pindah lensa);
+        // selain itu perubahan ≥1% relatif DAN jeda ≥40 ms sejak
+        // publish terakhir (maks 25 publish/dtk selama sapuan cepat —
+        // ramp AVCapture menghaluskan target di antaranya, nilai akhir
+        // persis tetap dipublish handleDragEnd).
+        guard snapped != lastPublished else { return }
+        let isDetentLanding = tickValues.contains(snapped)
+        let changedEnough = abs(log(snapped / lastPublished)) >= 0.01
+        let intervalElapsed = ZoomPublishStats.lastPublishAt.map {
+            Date().timeIntervalSince($0) >= 0.04
+        } ?? true
+        if isDetentLanding || (changedEnough && intervalElapsed) {
             publish(snapped)
         }
     }
@@ -321,7 +442,16 @@ struct ZoomSlider: View {
     }
 
     private func publish(_ value: Double) {
-        factor = value
+        // PERBAIKAN 13 Des 2026: faktor aktif sudah sama = engine sudah
+        // di nilai itu; publish ulang hanya membakar lockForConfiguration
+        // + ramp + invalidasi body CameraView tanpa perubahan apa pun
+        // (@Published menembak walau nilainya identik).
+        guard value != factor else {
+            lastPublished = value
+            return
+        }
+        ZoomPublishStats.notePublish()
+        onFactorChange(value)
         lastPublished = value
     }
 }

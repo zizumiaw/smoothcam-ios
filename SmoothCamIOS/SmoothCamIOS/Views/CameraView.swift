@@ -28,9 +28,13 @@ struct CameraView: View {
 
     @Query(sort: \AppPreferences.createdAt) private var prefsList: [AppPreferences]
     @StateObject private var engine: CaptureEngine
-    @ObservedObject private var stabilization: StabilizationEngine
-    @ObservedObject private var processor: VideoFrameProcessor
-    @ObservedObject private var bokeh: BokehEngine
+    // PERBAIKAN 13 Des 2026 (tombol bawah tidak responsif v10): CameraView
+    // TIDAK lagi meng-observe stabilization/processor/bokeh langsung —
+    // publish gyro/histogram/bokeh sebelumnya mengevaluasi ulang seluruh
+    // body termasuk bottomControls (shutter+carousel+slider) 5–60x/dtk.
+    // Observasi dipindah ke host kecil di akhir file (LevelerHost,
+    // HistogramHost, FocusHost, PreviewHost, CinematicPanelHost) supaya
+    // invalidasi hanya mengenai subtree-nya.
 
     @State private var cinematic = CinematicSettings()
     @State private var stabilizationSettings = StabilizationSettings()
@@ -78,9 +82,6 @@ struct CameraView: View {
             store: CaptureStore(context: modelContext), profile: profile
         )
         _engine = StateObject(wrappedValue: engine)
-        _stabilization = ObservedObject(wrappedValue: engine.stabilization)
-        _processor = ObservedObject(wrappedValue: engine.processor)
-        _bokeh = ObservedObject(wrappedValue: engine.processor.bokeh)
     }
 
     var body: some View {
@@ -92,7 +93,7 @@ struct CameraView: View {
             .onChange(of: engine.toastMessage) { _, newValue in handleToastMessage(newValue) }
             .onChange(of: preferences?.histogramEnabled) { _, newValue in handleHistogramToggleChange(newValue) }
             .onChange(of: preferences?.perModeTogglesJSON) { _, newValue in handlePerModeTogglesChange(newValue) }
-            .onChange(of: stabilization.isLevel) { _, newValue in handleLevelChange(newValue) }
+            // onChange isLevel pindah ke LevelerHost (isolasi subtree).
     }
 
     private var contentWithModeHandlers: some View {
@@ -314,7 +315,8 @@ struct CameraView: View {
                 DiagnosticsView(
                     profile: profile,
                     preferences: preferences,
-                    modelContext: modelContext
+                    modelContext: modelContext,
+                    engine: engine
                 )
             } else {
                 sheetLoadingView("Memuat diagnostik…")
@@ -448,9 +450,14 @@ struct CameraView: View {
         guard newMode != engine.mode, !engine.isRecording else { return }
         isTransitioning = true
         showStabilizationPanel = false
-        engine.setMode(newMode)
-        Task {
-            try? await Task.sleep(nanoseconds: 250_000_000)
+        // PERBAIKAN 13 Des 2026 (tombol bawah tidak responsif): setMode →
+        // configureSession sinkron memblokir main thread (estimasi
+        // 100–500 ms); beri press feedback/haptic/blur satu frame dulu
+        // supaya tap chip terasa langsung merespons.
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            engine.setMode(newMode)
+            try? await Task.sleep(nanoseconds: 200_000_000)
             isTransitioning = false
         }
     }
@@ -553,29 +560,29 @@ struct CameraView: View {
             // M3: nilai EFEKTIF per-mode (override per-mode, else global).
             if effectiveGrid {
                 GridOverlay()
+                    .equatable()
                     .ignoresSafeArea()
             }
-            FocusTargetView(
+            FocusHost(
+                bokeh: engine.processor.bokeh,
                 focusPoint: engine.focusPoint,
                 isFocusing: engine.isFocusing,
-                faceRects: engine.mode == .cinematic ? bokeh.faceRects : []
+                showFaces: engine.mode == .cinematic
             )
             .ignoresSafeArea()
 
             VStack(spacing: 0) {
                 topBar
                 if effectiveLeveler {
-                    LevelerView(
-                        rollDegrees: stabilization.rollDegrees,
-                        pitchDegrees: stabilization.pitchDegrees,
-                        isLevel: stabilization.isLevel,
-                        isHorizon360: stabilization.mode == .horizon360
+                    LevelerHost(
+                        stabilization: engine.stabilization,
+                        onLevelChange: handleLevelChange
                     )
                     .padding(.top, .dsSpace2)
                 }
                 if effectiveHistogram {
                     HStack {
-                        HistogramView(histogram: processor.histogram)
+                        HistogramHost(processor: engine.processor)
                         Spacer()
                     }
                     .padding(.horizontal, .dsSpace4)
@@ -657,41 +664,11 @@ struct CameraView: View {
 
     /// Preview: olahan (MTKView, bokeh/filter/MGC) bila pemrosesan aktif,
     /// else preview standar (AVCaptureVideoPreviewLayer, nol overhead).
-    @ViewBuilder
+    /// PERBAIKAN 13 Des 2026: dibungkus PreviewHost yang meng-observe
+    /// stabilization sendiri — publish horizon gyro hanya menginvalidasi
+    /// preview, bukan seluruh CameraView/bottomControls.
     private var previewLayer: some View {
-        if engine.useProcessedPreview {
-            ProcessedPreviewView(
-                processor: engine.processor,
-                rotationDegrees: previewRotationDegrees,
-                onTap: { point in engine.focusAt(viewPoint: point) }
-            )
-        } else {
-            CameraPreviewView(
-                session: engine.session,
-                sessionRunning: engine.sessionIsRunning,
-                sessionConfiguring: engine.sessionConfiguring,
-                mirrorEnabled: engine.mirrorEnabled,
-                isFrontCamera: engine.isFrontCamera,
-                rotationDegrees: previewRotationDegrees,
-                onTap: { devicePoint, viewPoint in
-                    engine.focusAtDevicePoint(devicePoint, viewPoint: viewPoint)
-                }
-            )
-        }
-    }
-
-    /// Koreksi visual Horizon/Soft EIS: derajat positif = putar konten
-    /// searah jarum jam. Kamera depan yang dicerminkan membalik arah
-    /// visual, jadi tandanya dibalik sebelum diteruskan ke preview.
-    /// Hardware mode: 0 (stabilisasi AVFoundation yang bekerja).
-    private var previewRotationDegrees: Double {
-        switch stabilization.mode {
-        case .softEIS, .horizon45, .horizon360:
-            let mirrorFlip = engine.isFrontCamera && engine.mirrorEnabled ? -1.0 : 1.0
-            return stabilization.horizonRotationDegrees * mirrorFlip
-        case .hardware:
-            return 0
-        }
+        PreviewHost(engine: engine, stabilization: engine.stabilization)
     }
 
     private var topBar: some View {
@@ -867,27 +844,25 @@ struct CameraView: View {
             // jadi tumpukan bawah makin pendek dan shutter + carousel
             // tetap selalu terlihat (aturan layout v9).
             ZoomSlider(
-                factor: Binding(
-                    get: { engine.zoomFactor },
-                    set: { engine.setZoomFactor($0) }
-                ),
+                factor: engine.zoomFactor,
+                onFactorChange: { engine.setZoomFactor($0) },
                 range: engine.zoomRange,
                 hasUltrawide: profile.lenses.contains(where: { $0.type == .ultrawide }),
                 curve: preferences.map { SettingsStore.zoomCurve(of: $0) } ?? ZoomCurve(),
                 onUltrawideTap: { switchToUltrawideWithTransition() },
                 clarity: glassClarity
             )
+            .equatable()
             .disabled(engine.state != .ready)
             .padding(.horizontal, .dsSpace4)
             ModeCarousel(
-                selected: Binding(
-                    get: { engine.mode },
-                    set: { changeMode($0) }
-                ),
+                selected: engine.mode,
+                onSelect: { changeMode($0) },
                 supportedModes: engine.supportedModes(),
                 isRecording: engine.isRecording,
                 clarity: glassClarity
             )
+            .equatable()
             .padding(.horizontal, .dsSpace4)
             shutterButton
                 // Safe area bawah sudah memberi jarak dari home
@@ -937,7 +912,11 @@ struct CameraView: View {
         } else {
             switch engine.mode {
             case .cinematic:
-                CinematicPanel(
+                // PERBAIKAN 13 Des 2026: host meng-observe bokeh/processor
+                // sendiri — publish FPS/faceRects hanya menginvalidasi
+                // panel, bukan bottomControls.
+                CinematicPanelHost(
+                    engine: engine,
                     settings: Binding(
                         get: { cinematic },
                         set: {
@@ -947,12 +926,6 @@ struct CameraView: View {
                     ),
                     effectiveEngine: effectiveEngine,
                     isLite: isLiteTier,
-                    measuredFPS: bokeh.measuredFPS,
-                    segmentationLongSide: bokeh.segmentationLongSide,
-                    isDegraded: bokeh.isDegraded,
-                    bokehError: bokeh.lastError,
-                    processingError: engine.processedPreviewFailureReason
-                        ?? processor.processingError,
                     clarity: glassClarity,
                     onEngineChange: { tier in
                         guard let preferences else { return }
@@ -1182,5 +1155,143 @@ final class PreviewView: UIView {
     var videoPreviewLayer: AVCaptureVideoPreviewLayer {
         // swiftlint:disable:next force_cast
         layer as! AVCaptureVideoPreviewLayer
+    }
+}
+
+// MARK: - Host isolasi subtree (PERBAIKAN 13 Des 2026, tombol bawah
+// tidak responsif v10). CameraView tidak lagi meng-observe
+// stabilization/processor/bokeh: publish frekuensi tinggi (gyro,
+// histogram, FPS/faceRects bokeh) hanya menginvalidasi host kecil ini,
+// bukan seluruh body termasuk bottomControls (shutter+carousel+slider).
+
+private struct LevelerHost: View {
+    @ObservedObject var stabilization: StabilizationEngine
+    var onLevelChange: (Bool) -> Void
+
+    var body: some View {
+        LevelerView(
+            rollDegrees: stabilization.rollDegrees,
+            pitchDegrees: stabilization.pitchDegrees,
+            isLevel: stabilization.isLevel,
+            isHorizon360: stabilization.mode == .horizon360
+        )
+        .equatable()
+        .onChange(of: stabilization.isLevel) { _, newValue in
+            onLevelChange(newValue)
+        }
+    }
+}
+
+private struct HistogramHost: View {
+    @ObservedObject var processor: VideoFrameProcessor
+
+    var body: some View {
+        HistogramView(histogram: processor.histogram)
+            .equatable()
+    }
+}
+
+private struct FocusHost: View {
+    @ObservedObject var bokeh: BokehEngine
+    var focusPoint: CGPoint?
+    var isFocusing: Bool
+    var showFaces: Bool
+
+    var body: some View {
+        FocusTargetView(
+            focusPoint: focusPoint,
+            isFocusing: isFocusing,
+            faceRects: showFaces ? bokeh.faceRects : []
+        )
+        .equatable()
+    }
+}
+
+private struct PreviewHost: View {
+    let engine: CaptureEngine
+    @ObservedObject var stabilization: StabilizationEngine
+
+    /// Koreksi visual Horizon/Soft EIS: derajat positif = putar konten
+    /// searah jarum jam. Kamera depan yang dicerminkan membalik arah
+    /// visual. Hardware mode: 0 (stabilisasi AVFoundation yang bekerja).
+    private var previewRotationDegrees: Double {
+        switch stabilization.mode {
+        case .softEIS, .horizon45, .horizon360:
+            let mirrorFlip = engine.isFrontCamera && engine.mirrorEnabled ? -1.0 : 1.0
+            return stabilization.horizonRotationDegrees * mirrorFlip
+        case .hardware:
+            return 0
+        }
+    }
+
+    var body: some View {
+        if engine.useProcessedPreview {
+            ProcessedPreviewView(
+                processor: engine.processor,
+                rotationDegrees: previewRotationDegrees,
+                onTap: { point in engine.focusAt(viewPoint: point) }
+            )
+        } else {
+            CameraPreviewView(
+                session: engine.session,
+                sessionRunning: engine.sessionIsRunning,
+                sessionConfiguring: engine.sessionConfiguring,
+                mirrorEnabled: engine.mirrorEnabled,
+                isFrontCamera: engine.isFrontCamera,
+                rotationDegrees: previewRotationDegrees,
+                onTap: { devicePoint, viewPoint in
+                    engine.focusAtDevicePoint(devicePoint, viewPoint: viewPoint)
+                }
+            )
+        }
+    }
+}
+
+private struct CinematicPanelHost: View {
+    let engine: CaptureEngine
+    @ObservedObject private var bokeh: BokehEngine
+    @ObservedObject private var processor: VideoFrameProcessor
+    @Binding var settings: CinematicSettings
+    var effectiveEngine: EngineTier
+    var isLite: Bool
+    var clarity: Double
+    var onEngineChange: ((EngineTier?) -> Void)?
+    var onCenterFocus: (() -> Void)?
+
+    init(
+        engine: CaptureEngine,
+        settings: Binding<CinematicSettings>,
+        effectiveEngine: EngineTier,
+        isLite: Bool,
+        clarity: Double,
+        onEngineChange: ((EngineTier?) -> Void)?,
+        onCenterFocus: (() -> Void)?
+    ) {
+        self.engine = engine
+        _bokeh = ObservedObject(wrappedValue: engine.processor.bokeh)
+        _processor = ObservedObject(wrappedValue: engine.processor)
+        _settings = settings
+        self.effectiveEngine = effectiveEngine
+        self.isLite = isLite
+        self.clarity = clarity
+        self.onEngineChange = onEngineChange
+        self.onCenterFocus = onCenterFocus
+    }
+
+    var body: some View {
+        CinematicPanel(
+            settings: $settings,
+            effectiveEngine: effectiveEngine,
+            isLite: isLite,
+            measuredFPS: bokeh.measuredFPS,
+            segmentationLongSide: bokeh.segmentationLongSide,
+            isDegraded: bokeh.isDegraded,
+            bokehError: bokeh.lastError,
+            processingError: engine.processedPreviewFailureReason
+                ?? processor.processingError,
+            clarity: clarity,
+            onEngineChange: onEngineChange,
+            onCenterFocus: onCenterFocus
+        )
     }
 }

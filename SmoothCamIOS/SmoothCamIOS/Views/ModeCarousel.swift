@@ -4,6 +4,25 @@
 // (dari hasil audit S01) DISEMBUNYIKAN, bukan di-disable (keputusan desain).
 // Mode terpilih: teks aksen semibold + pill aksen. Ganti mode memicu
 // transisi blur 250 ms di CameraView (BlurTransition).
+//
+// PERBAIKAN 13 Des 2026 (tombol bawah tidak responsif v10 — keluhan xel
+// spesifik: tombol rekam + chip menu Foto/Video/dll): carousel berada
+// di tumpukan bottomControls yang dievaluasi ulang tiap publish gyro/
+// histogram/bokeh karena CameraView meng-observe 4 ObservableObject.
+// Isolasi subtree: API diubah dari @Binding menjadi nilai + closure
+// (dengan Binding, == tidak bermakna — instance lama & baru membaca
+// nilai live yang sama) dan ModeCarousel/ModeChip Equatable, sehingga
+// invalidasi frekuensi tinggi tidak membangun ulang ScrollView + 8
+// chip. Call site CameraView WAJIB disesuaikan + diberi `.equatable()`
+// (kode persis dilaporkan ke koordinator). Gesture: tap chip TIDAK
+// bersaing dengan drag slider zoom (area gesture slider hanya track
+// 36 pt di kapsulnya sendiri, terpisah spacing dari carousel/shutter)
+// dan tidak ada overlay dekoratif di atas chip (DSFallbackGlass sudah
+// allowsHitTesting(false) sejak v8); yang menunda rasa tap chip adalah
+// (a) evaluasi ulang body di atas, (b) configureSession sinkron di
+// main thread pada jalur tap (dilaporkan ke koordinator), dan
+// (c) perilaku standar ScrollView: sentuhan pertama saat carousel
+// masih meluncur/snap hanya menghentikan scroll.
 
 import SwiftUI
 
@@ -44,8 +63,21 @@ extension CameraMode {
     }
 }
 
-struct ModeCarousel: View {
-    @Binding var selected: CameraMode
+struct ModeCarousel: View, Equatable {
+    // PERBAIKAN 13 Des 2026: == hanya input nilai; closure onSelect
+    // perilakunya stabil. @State centeredMode tetap menginvalidasi
+    // carousel sendiri saat scroll (chip tengah berubah).
+    static func == (lhs: ModeCarousel, rhs: ModeCarousel) -> Bool {
+        lhs.selected == rhs.selected
+            && lhs.supportedModes == rhs.supportedModes
+            && lhs.isRecording == rhs.isRecording
+            && lhs.clarity == rhs.clarity
+    }
+
+    /// Mode aktif dari CaptureEngine.mode.
+    var selected: CameraMode
+    /// Tap chip — diteruskan CameraView ke changeMode(_:).
+    var onSelect: (CameraMode) -> Void
     /// Mode yang didukung perangkat (dari audit S01). Slo-Mo disembunyikan
     /// bila perangkat tidak dukung high-frame-rate.
     var supportedModes: [CameraMode] = CameraMode.allCases
@@ -69,8 +101,9 @@ struct ModeCarousel: View {
                         clarity: clarity
                     ) {
                         guard !isRecording else { return }
-                        selected = mode
+                        onSelect(mode)
                     }
+                    .equatable()
                     .id(mode)
                     .accessibilityLabel(
                         mode.displayName + (mode == selected ? ", mode terpilih" : "")
@@ -89,17 +122,34 @@ struct ModeCarousel: View {
         // PERBAIKAN 10 Des 2026: haptic saat ganti mode + chip terpilih
         // selalu dibawa ke tengah (snap-to-center, .dsSpring).
         .sensoryFeedback(.selection, trigger: selected)
-        .onAppear { centeredMode = selected }
+        // PERBAIKAN 13 Des 2026: tulis @State hanya bila berubah —
+        // penulisan nilai sama tetap menginvalidasi body carousel.
+        .onAppear {
+            if centeredMode != selected { centeredMode = selected }
+        }
         .onChange(of: selected) { _, newValue in
-            withAnimation(.dsSpring) { centeredMode = newValue }
+            if centeredMode != newValue {
+                withAnimation(.dsSpring) { centeredMode = newValue }
+            }
         }
         .onChange(of: supportedModes) { _, _ in
-            centeredMode = selected
+            if centeredMode != selected { centeredMode = selected }
         }
     }
 }
 
-private struct ModeChip: View {
+private struct ModeChip: View, Equatable {
+    // PERBAIKAN 13 Des 2026: saat scroll, centeredMode berubah per
+    // chip yang dilewati; Equatable membuat hanya chip yang status
+    // tengah/terpilihnya berubah yang dievaluasi ulang, bukan 8 chip.
+    // Closure action perilakunya stabil per mode.
+    static func == (lhs: ModeChip, rhs: ModeChip) -> Bool {
+        lhs.mode == rhs.mode
+            && lhs.isSelected == rhs.isSelected
+            && lhs.isCentered == rhs.isCentered
+            && lhs.clarity == rhs.clarity
+    }
+
     let mode: CameraMode
     let isSelected: Bool
     let isCentered: Bool
@@ -125,6 +175,14 @@ private struct ModeChip: View {
                     : Color.clear,
                 in: .capsule
             )
+            // PERBAIKAN 13 Des 2026: area tap chip hanya ±34 pt
+            // (teks + padding vertikal) — di bawah target nyaman 44 pt
+            // dan terasa "tidak kena" saat ditekan cepat. Frame 40 pt
+            // sesudah background memperbesar area tap tanpa mengubah
+            // ukuran pill visual; total konten 40 + padding 16 = 56 pt
+            // pas dengan frame carousel.
+            .frame(minHeight: 40)
+            .contentShape(Rectangle())
             // PERBAIKAN 10 Des 2026 (komponen 2): chip di tengah viewport
             // membesar 1.08 saat drag/snap; scale 1.05 lama pada chip
             // terpilih DIHAPUS supaya tidak berebut dengan scale tengah.

@@ -14,6 +14,9 @@ struct DiagnosticsView: View {
     let profile: DeviceProfile
     let preferences: AppPreferences
     let modelContext: ModelContext
+    /// Engine kamera untuk seksi runtime (PERBAIKAN 13 Des 2026):
+    /// device + format yang benar-benar aktif, bukan laporan audit.
+    @ObservedObject var engine: CaptureEngine
 
     @State private var reportText: String = ""
     /// PERBAIKAN 10 Des 2026 (pola sama seperti CameraView): dua .sheet
@@ -35,6 +38,7 @@ struct DiagnosticsView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: .dsSpace4) {
+                    runtimeSection
                     toolsSection
                     perModeSection
                     reportSection
@@ -85,6 +89,99 @@ struct DiagnosticsView: View {
                 lenses: lenses,
                 report: profile.report
             )
+        }
+    }
+
+    // MARK: - Runtime saat ini (PERBAIKAN 13 Des 2026, chip 4K/60)
+    //
+    // Nilai SEBENARNYA dari CaptureEngine.runtimeDiagnostics (device +
+    // activeFormat sesudah commit, publish di-gate). Ini kunci
+    // verifikasi tes perangkat: foto seksi ini menunjukkan apakah
+    // Video belakang 1x benar kamera fisik Wide 3840x2160 @ 60 fps,
+    // atau dibatasi pipeline (Horizon/filter) / suhu.
+    // TEMPAT INTEGRASI koordinator: baris horizon/bokeh agent lain
+    // ditambah sebagai reportRow baru di VStack di bawah ini (field
+    // baru di RuntimeDiagnostics), bukan seksi terpisah.
+    private var runtimeSection: some View {
+        let runtime = engine.runtimeDiagnostics
+        return VStack(alignment: .leading, spacing: .dsSpace2) {
+            Text("Runtime saat ini")
+                .font(.dsTitle3)
+                .foregroundStyle(Color.dsText)
+            Text("Keadaan kamera yang benar-benar aktif sekarang — bukan hasil audit. Untuk cek 4K/60: buka mode Video belakang 1x, lalu foto seksi ini.")
+                .font(.dsCaption)
+                .foregroundStyle(Color.dsTextMuted)
+            VStack(alignment: .leading, spacing: 0) {
+                reportRow(label: "Mode", value: runtime.modeLabel)
+                reportRow(label: "Kamera aktif", value: runtime.deviceLabel)
+                reportRow(label: "Format diminta", value: runtime.requestedFormatLabel)
+                reportRow(label: "Format aktif", value: runtime.activeFormatLabel)
+                reportRow(label: "Batas format", value: runtime.capReasonLabel)
+                reportRow(label: "Stabilisasi", value: runtime.stabilizationLabel)
+                reportRow(label: "Filter", value: runtime.filterLabel)
+                reportRow(label: "Suhu", value: runtime.thermalLabel)
+                // PERBAIKAN 13 Des 2026 (integrasi koordinator): nilai
+                // runtime horizon/bokeh/invalidasi — fakta untuk tes
+                // berikutnya, bukan tebakan. Snapshot saat seksi
+                // dirender; tutup-buka untuk nilai terbaru.
+                reportRow(
+                    label: "Horizon θ / koreksi",
+                    value: String(
+                        format: "%.1f° / %.1f°",
+                        engine.stabilization.rollDegrees,
+                        engine.stabilization.horizonRotationDegrees
+                    )
+                )
+                reportRow(
+                    label: "Skala penutup horizon",
+                    value: String(
+                        format: "%.2fx · extent %.0fx%.0f dari frame %.0fx%.0f · %d frame",
+                        engine.processor.horizonDiagnostics.cornerScale,
+                        engine.processor.horizonDiagnostics.resultExtentWidth,
+                        engine.processor.horizonDiagnostics.resultExtentHeight,
+                        engine.processor.horizonDiagnostics.frameWidth,
+                        engine.processor.horizonDiagnostics.frameHeight,
+                        engine.processor.horizonDiagnostics.appliedCount
+                    )
+                )
+                reportRow(
+                    label: "Jalur rekaman terakhir",
+                    value: engine.lastRecordingUsedPipeline
+                        ? "pipeline · fit \(engine.lastPipelineStats?.lastFitMode ?? "-")"
+                            + String(
+                                format: " · skala %.2f · extent %.0fx%.0f",
+                                engine.lastPipelineStats?.lastFitScale ?? 1,
+                                engine.lastPipelineStats?.lastExtentWidth ?? 0,
+                                engine.lastPipelineStats?.lastExtentHeight ?? 0
+                            )
+                        : "MovieFileOutput"
+                )
+                reportRow(
+                    label: "Bokeh FPS / segmentasi",
+                    value: "\(engine.processor.bokeh.measuredFPS.map { String(format: "%.0f fps", $0) } ?? "mengukur…")"
+                        + " · input \(engine.processor.bokeh.segmentationLongSide)px"
+                        + " · mask \(engine.processor.bokeh.maskLongSide.map(String.init) ?? "-")px"
+                )
+                reportRow(
+                    label: "Bokeh kualitas / jalur / mesin",
+                    value: "\(engine.processor.bokeh.segmentationQuality)"
+                        + " · \(engine.processor.bokeh.compositePath)"
+                        + " · \(engine.processor.bokeh.activeEngine)"
+                )
+                reportRow(
+                    label: "Publish slider zoom",
+                    value: String(
+                        format: "drag %.1f/dtk · publish %.1f/dtk",
+                        ZoomPublishStats.rates().dragPerSecond,
+                        ZoomPublishStats.rates().publishPerSecond
+                    )
+                )
+            }
+            .background(Color.dsSurface, in: .rect(cornerRadius: .dsRadiusLG))
+            Button("Reset penghitung publish slider") {
+                ZoomPublishStats.reset()
+            }
+            .font(.dsCaption)
         }
     }
 

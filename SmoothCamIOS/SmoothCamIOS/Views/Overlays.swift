@@ -5,12 +5,23 @@
 // Semua overlay murni visual (hitTest diblokir) kecuali target fokus.
 // Leveler membaca derajat dari StabilizationEngine; histogram dari
 // VideoFrameProcessor; kotak wajah dari BokehEngine.
+//
+// PERBAIKAN 13 Des 2026 (tombol tidak responsif v10): semua overlay
+// Equatable dengan perbandingan terkuantisasi. CameraView meng-observe
+// 4 ObservableObject sekaligus sehingga publish gyro (≥0,1°), histogram
+// (10 Hz) & faceRects (4 Hz) mengevaluasi ulang seluruh body-nya;
+// overlay yang input visualnya tidak berubah secara terlihat tidak
+// perlu dievaluasi ulang. Kuantisasi dipilih di bawah ambang terlihat
+// (garis leveler 0,25°, bin histogram 0,004 ≈ 0,18 pt, kotak wajah
+// 0,002 ≈ 0,8 pt) — tampilan tidak berubah. Agar SwiftUI melewati body
+// overlay, call site di CameraView diberi `.equatable()` (dilaporkan
+// ke koordinator).
 
 import SwiftUI
 
 // MARK: - Grid komposisi (rule-of-thirds 3x3)
 
-struct GridOverlay: View {
+struct GridOverlay: View, Equatable {
     var body: some View {
         GeometryReader { geometry in
             Path { path in
@@ -33,14 +44,30 @@ struct GridOverlay: View {
 
 // MARK: - Leveler / waterpass
 
-struct LevelerView: View {
+struct LevelerView: View, Equatable {
     /// Derajat miring (roll) dari StabilizationEngine.
     var rollDegrees: Double
-    /// Derajat pitch (miring depan-belakang).
+    /// Derajat pitch (miring depan-belakang). CATATAN 13 Des 2026:
+    /// nilai ini TIDAK dipakai body leveler sama sekali (garis & label
+    /// hanya dari roll) — publish pitchDegrees gyro menginvalidasi
+    /// CameraView tanpa efek visual; gate-nya dilaporkan ke koordinator
+    /// untuk diperketat/dihapus di StabilizationEngine.
     var pitchDegrees: Double
     var isLevel: Bool
     /// Mode Horizon 360°: garis berputar penuh mengikuti attitude.
     var isHorizon360: Bool = false
+
+    // PERBAIKAN 13 Des 2026: pitchDegrees sengaja TIDAK dibandingkan
+    // (tidak digambar); roll dibandingkan terkuantisasi 0,25° untuk
+    // garis + derajat bulat bertanda untuk label, supaya publish gyro
+    // 0,1° yang tidak mengubah tampilan tidak mengevaluasi ulang leveler.
+    static func == (lhs: LevelerView, rhs: LevelerView) -> Bool {
+        lhs.isLevel == rhs.isLevel
+            && lhs.isHorizon360 == rhs.isHorizon360
+            && Int(lhs.rollDegrees) == Int(rhs.rollDegrees)
+            && (lhs.rollDegrees / 0.25).rounded()
+                == (rhs.rollDegrees / 0.25).rounded()
+    }
 
     var body: some View {
         VStack(spacing: .dsSpace2) {
@@ -88,8 +115,34 @@ struct LevelerView: View {
 
 // MARK: - Histogram cahaya live
 
-struct HistogramView: View {
+struct HistogramView: View, Equatable {
     var histogram: HistogramResult?
+
+    // PERBAIKAN 13 Des 2026: histogram dipublish 10 Hz; adegan statis
+    // menghasilkan bin yang bergetar kecil tiap publish. Bandingkan
+    // terkuantisasi (bin 0,004 ≈ 0,18 pt tinggi batang) + penilaian
+    // eksposur + flag clipping, supaya publish yang tidak mengubah
+    // tampilan tidak membangun ulang 64 batang.
+    static func == (lhs: HistogramView, rhs: HistogramView) -> Bool {
+        switch (lhs.histogram, rhs.histogram) {
+        case (nil, nil):
+            return true
+        case let (left?, right?):
+            guard left.exposure == right.exposure,
+                  (left.shadowClip > 0.25) == (right.shadowClip > 0.25),
+                  (left.highlightClip > 0.25)
+                      == (right.highlightClip > 0.25),
+                  left.bins.count == right.bins.count
+            else { return false }
+            for index in left.bins.indices
+            where abs(left.bins[index] - right.bins[index]) >= 0.004 {
+                return false
+            }
+            return true
+        default:
+            return false
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -139,13 +192,33 @@ struct HistogramView: View {
 
 // MARK: - Target fokus & kotak face tracking
 
-struct FocusTargetView: View {
+struct FocusTargetView: View, Equatable {
     /// Titik fokus terakhir (koordinat view 0–1) + state.
     var focusPoint: CGPoint?
     var isFocusing: Bool = false
     /// Kotak wajah dari BokehEngine (koordinat ternormalisasi 0–1,
     /// origin kiri-atas) — digambar di atas preview.
     var faceRects: [CGRect] = []
+
+    // PERBAIKAN 13 Des 2026: faceRects dipublish maks 4x/dtk dan
+    // koordinat Vision bergetar di desimal kecil walau wajah diam
+    // (gate engine hanya kesamaan persis). Kuantisasi 0,002
+    // (≈0,8 pt di layar) melewatkan getaran tak terlihat itu.
+    static func == (lhs: FocusTargetView, rhs: FocusTargetView) -> Bool {
+        guard lhs.focusPoint == rhs.focusPoint,
+              lhs.isFocusing == rhs.isFocusing,
+              lhs.faceRects.count == rhs.faceRects.count
+        else { return false }
+        for (left, right) in zip(lhs.faceRects, rhs.faceRects) {
+            if abs(left.minX - right.minX) >= 0.002
+                || abs(left.minY - right.minY) >= 0.002
+                || abs(left.width - right.width) >= 0.002
+                || abs(left.height - right.height) >= 0.002 {
+                return false
+            }
+        }
+        return true
+    }
 
     var body: some View {
         GeometryReader { geometry in
