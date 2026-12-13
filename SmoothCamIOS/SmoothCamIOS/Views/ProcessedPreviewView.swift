@@ -157,15 +157,26 @@ struct ProcessedPreviewView: UIViewRepresentable {
 
             // Rotasi koreksi (Soft EIS / Horizon) mengelilingi tengah
             // drawable. CIImage y-up: tanda dibalik dari koreksi visual
-            // searah jarum jam. Skala penutup sudut eksak untuk aspek
-            // drawable: cos|θ| + r·sin|θ|.
+            // searah jarum jam.
+            // PERBAIKAN 13 Des 2026 (zoom horizon tidak pas): skala
+            // penutup lama dihitung dari aspek drawable saja
+            // (cos + max(r,1/r)·sin) — rumus itu hanya eksak bila
+            // konten dan tujuan se-aspek. Di sini konten aspect-fill
+            // (1425×2532) lebih lebar dari drawable layar
+            // (1170×2532), jadi rumus lama over-zoom ±22% (2,24× vs
+            // kebutuhan eksak 1,84× pada 45°). Sekarang skala eksak
+            // dari rect konten sebenarnya vs rect drawable, dan
+            // sudutnya sudut tampil terhaluskan yang sama dengan
+            // rekaman — zoom tidak berubah saat HP diam miring.
             if rotationDegrees != 0 {
                 let radians = -CGFloat(rotationDegrees) * .pi / 180
-                let aspect = max(
-                    drawableSize.width / drawableSize.height,
-                    drawableSize.height / drawableSize.width
+                let cornerScale = StabilizationEngine.coverScale(
+                    contentSize: CGSize(
+                        width: scaledWidth, height: scaledHeight
+                    ),
+                    destinationSize: drawableSize,
+                    rotationDegrees: rotationDegrees
                 )
-                let cornerScale = cos(abs(radians)) + aspect * sin(abs(radians))
                 let cx = drawableSize.width / 2
                 let cy = drawableSize.height / 2
                 let aboutCenter = CGAffineTransform(translationX: -cx, y: -cy)

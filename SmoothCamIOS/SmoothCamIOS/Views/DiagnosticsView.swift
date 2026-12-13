@@ -102,6 +102,16 @@ struct DiagnosticsView: View {
     // TEMPAT INTEGRASI koordinator: baris horizon/bokeh agent lain
     // ditambah sebagai reportRow baru di VStack di bawah ini (field
     // baru di RuntimeDiagnostics), bukan seksi terpisah.
+    /// "1.0.2 (12)" dari CFBundleShortVersionString + CFBundleVersion
+    /// bundle terinstall (MARKETING_VERSION/CURRENT_PROJECT_VERSION
+    /// di project, diteruskan Info.plist).
+    private static var appVersionLabel: String {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? "-"
+        let build = info?["CFBundleVersion"] as? String ?? "-"
+        return "\(version) (\(build))"
+    }
+
     private var runtimeSection: some View {
         let runtime = engine.runtimeDiagnostics
         return VStack(alignment: .leading, spacing: .dsSpace2) {
@@ -112,6 +122,11 @@ struct DiagnosticsView: View {
                 .font(.dsCaption)
                 .foregroundStyle(Color.dsTextMuted)
             VStack(alignment: .leading, spacing: 0) {
+                // PERBAIKAN 13 Des 2026 (instruksi xel versi 1.0.2):
+                // versi tampil + build dari Info.plist bundle yang
+                // benar-benar terinstall, supaya "belum ke-update"
+                // bisa dibedakan dari "sudah update tapi sama".
+                reportRow(label: "Versi", value: Self.appVersionLabel)
                 reportRow(label: "Mode", value: runtime.modeLabel)
                 reportRow(label: "Kamera aktif", value: runtime.deviceLabel)
                 reportRow(label: "Format diminta", value: runtime.requestedFormatLabel)
@@ -125,7 +140,7 @@ struct DiagnosticsView: View {
                 // berikutnya, bukan tebakan. Snapshot saat seksi
                 // dirender; tutup-buka untuk nilai terbaru.
                 reportRow(
-                    label: "Horizon θ / koreksi",
+                    label: "Horizon θ / koreksi halus",
                     value: String(
                         format: "%.1f° / %.1f°",
                         engine.stabilization.rollDegrees,
@@ -133,7 +148,7 @@ struct DiagnosticsView: View {
                     )
                 )
                 reportRow(
-                    label: "Skala penutup horizon",
+                    label: "Skala penutup horizon (rekaman)",
                     value: String(
                         format: "%.2fx · extent %.0fx%.0f dari frame %.0fx%.0f · %d frame",
                         engine.processor.horizonDiagnostics.cornerScale,

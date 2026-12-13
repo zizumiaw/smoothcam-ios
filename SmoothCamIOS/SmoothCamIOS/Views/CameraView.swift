@@ -58,6 +58,11 @@ struct CameraView: View {
     /// bisa muncul lagi setelah pengguna menekan "Nanti saja".
     @State private var didShowPermissionSheet = false
     @State private var showStabilizationPanel = false
+    /// PERBAIKAN 13 Des 2026 (instruksi xel): panel mode yang sedang
+    /// terbuka bisa disembunyikan lewat ikon chevron di atas panel
+    /// supaya tidak menghalangi preview video. State sesi saja;
+    /// ganti mode / buka panel stabilisasi menampilkannya lagi.
+    @State private var isModePanelHidden = false
     @State private var isTransitioning = false
     @State private var now = Date()
     @State private var blink = false
@@ -157,6 +162,9 @@ struct CameraView: View {
     }
 
     private func handleModeChange(_ newMode: CameraMode) {
+        // Panel mode baru selalu tampil dulu (sembunyi hanya untuk
+        // panel yang sedang terbuka saat ikon diketuk).
+        isModePanelHidden = false
         // Mode baru: muat filter per-mode + sinkronkan engine.
         if let preferences {
             selectedFilter = SettingsStore.filter(for: newMode, in: preferences)
@@ -742,6 +750,7 @@ struct CameraView: View {
                     )
                 }
                 Button {
+                    isModePanelHidden = false
                     showStabilizationPanel.toggle()
                 } label: {
                     Image(systemName: "gyroscope")
@@ -835,9 +844,49 @@ struct CameraView: View {
             || engine.mode == .pro || engine.mode == .filter
     }
 
+    /// Panel benar-benar tampil (ada panel + tidak disembunyikan).
+    /// Shutter hanya mengecil selama panel tampil; saat disembunyikan
+    /// preview lega dan shutter kembali Ø72.
+    private var hasVisibleModePanel: Bool {
+        hasModePanel && !isModePanelHidden
+    }
+
     private var bottomControls: some View {
         VStack(spacing: .dsSpace3) {
-            modePanel
+            // PERBAIKAN 13 Des 2026 (instruksi xel): ikon chevron kaca
+            // di baris sendiri tepat di atas panel (tidak menimpa
+            // kontrol panel mana pun) untuk menyembunyikan/menampilkan
+            // panel mode agar tidak menghalangi preview. Ikon tetap
+            // ada saat panel disembunyikan; slider zoom, carousel, dan
+            // shutter di bawahnya tidak ikut hilang. Baris ini hanya
+            // ada bila mode ini punya panel.
+            if hasModePanel {
+                HStack {
+                    Spacer()
+                    Button {
+                        DSHaptics.light()
+                        withAnimation(.dsSpring) {
+                            isModePanelHidden.toggle()
+                        }
+                    } label: {
+                        Image(systemName: isModePanelHidden
+                            ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 14, weight: .semibold))
+                    }
+                    .buttonStyle(GlassCircleButtonStyle(
+                        diameter: 36,
+                        isActive: isModePanelHidden,
+                        clarity: glassClarity
+                    ))
+                    .accessibilityLabel(isModePanelHidden
+                        ? "Tampilkan panel menu" : "Sembunyikan panel menu")
+                }
+                .padding(.horizontal, .dsSpace4)
+            }
+            if !isModePanelHidden {
+                modePanel
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
             // PERBAIKAN 13 Des 2026 (instruksi xel): roda zoom diganti
             // slider horizontal selebar kontrol bawah. Tingginya 82 pt
             // (roda lama 92 pt saat panel tampil / 120 pt tanpa panel),
@@ -1016,7 +1065,7 @@ struct CameraView: View {
 
     /// Ø64 saat panel konteks aktif (memberi ruang), else Ø72.
     private var shutterDiameter: CGFloat {
-        hasModePanel ? 64 : 72
+        hasVisibleModePanel ? 64 : 72
     }
 
     private func shutterTapped() {
@@ -1102,14 +1151,22 @@ struct CameraPreviewView: UIViewRepresentable {
         }
         // Rotasi koreksi Soft EIS / Horizon (di sekitar tengah view).
         // UIKit y-down: sudut positif = searah jarum jam, sesuai definisi
-        // koreksi visual StabilizationEngine. Skala penutup sudut eksak
-        // untuk aspek bounds: cos|θ| + r·sin|θ|.
+        // koreksi visual StabilizationEngine.
+        // PERBAIKAN 13 Des 2026 (zoom horizon tidak pas): skala
+        // penutup eksak dari rect konten vs rect tujuan lewat rumus
+        // bersama StabilizationEngine.coverScale. Di jalur standar
+        // ini konten ter-clip persis ke bounds view dan tujuannya
+        // bounds yang sama (layar penuh), jadi skalanya memang lebih
+        // besar daripada preview olahan (aspek layar 19,5:9 vs video
+        // 16:9) — jalur ini hanya fallback bila preview olahan
+        // gagal; Horizon normal selalu lewat preview olahan.
         if rotationDegrees != 0 {
             let radians = CGFloat(rotationDegrees) * .pi / 180
-            let width = max(uiView.bounds.width, 1)
-            let height = max(uiView.bounds.height, 1)
-            let aspect = max(width / height, height / width)
-            let cornerScale = cos(abs(radians)) + aspect * sin(abs(radians))
+            let cornerScale = StabilizationEngine.coverScale(
+                contentSize: uiView.bounds.size,
+                destinationSize: uiView.bounds.size,
+                rotationDegrees: rotationDegrees
+            )
             uiView.transform = CGAffineTransform(rotationAngle: radians)
                 .scaledBy(x: cornerScale, y: cornerScale)
         } else {
@@ -1215,13 +1272,11 @@ private struct PreviewHost: View {
     /// searah jarum jam. Kamera depan yang dicerminkan membalik arah
     /// visual. Hardware mode: 0 (stabilisasi AVFoundation yang bekerja).
     private var previewRotationDegrees: Double {
-        switch stabilization.mode {
-        case .softEIS, .horizon45, .horizon360:
-            let mirrorFlip = engine.isFrontCamera && engine.mirrorEnabled ? -1.0 : 1.0
-            return stabilization.horizonRotationDegrees * mirrorFlip
-        case .hardware:
-            return 0
-        }
+        // Sudut tampil terhaluskan yang sama dengan jalur rekaman;
+        // target Hardware 0 sehingga koreksi meluruh halus saat
+        // ganti mode, bukan snap ke 0.
+        let mirrorFlip = engine.isFrontCamera && engine.mirrorEnabled ? -1.0 : 1.0
+        return stabilization.horizonRotationDegrees * mirrorFlip
     }
 
     var body: some View {
@@ -1285,7 +1340,6 @@ private struct CinematicPanelHost: View {
             isLite: isLite,
             measuredFPS: bokeh.measuredFPS,
             segmentationLongSide: bokeh.segmentationLongSide,
-            isDegraded: bokeh.isDegraded,
             bokehError: bokeh.lastError,
             processingError: engine.processedPreviewFailureReason
                 ?? processor.processingError,

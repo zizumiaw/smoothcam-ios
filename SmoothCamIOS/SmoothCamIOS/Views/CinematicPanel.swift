@@ -20,8 +20,7 @@ struct CinematicPanel: View {
     /// ambigu antara belum mengukur, terlalu lambat, dan gagal.
     var measuredFPS: Double?
     /// Sisi panjang input segmentasi (px), mis. 960 untuk 540×960.
-    var segmentationLongSide: Int = 960
-    var isDegraded: Bool = false
+    var segmentationLongSide: Int = 720
     var bokehError: String?
     /// Alasan preview olahan/bokeh tidak aktif, bila ada.
     var processingError: String?
@@ -161,11 +160,13 @@ struct CinematicPanel: View {
                 Text(bokehStatusText)
                     .font(.dsMonoSmall)
                     .foregroundStyle(Color.dsTextMuted)
-                if isDegraded {
-                    Text("turun otomatis")
-                        .font(.dsCaption)
-                        .foregroundStyle(Color.dsWarning)
-                }
+                // PERBAIKAN 13 Des 2026 (instruksi xel "jangan
+                // turunkan kualitas"): segmentasi tidak lagi turun
+                // otomatis — label status jujur tier tetap, fps di
+                // sebelahnya tetap angka terukur apa adanya.
+                Text("kualitas tetap")
+                    .font(.dsCaption)
+                    .foregroundStyle(Color.dsTextMuted)
                 Spacer()
             }
             if let processingError {
