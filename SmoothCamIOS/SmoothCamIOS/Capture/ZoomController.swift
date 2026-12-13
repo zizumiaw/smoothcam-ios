@@ -105,7 +105,7 @@ struct ZoomCapability {
                 Double(device.maxAvailableVideoZoomFactor)
             )
         }
-        if capability.hasVirtualDevice {
+        if activeDeviceIsVirtual {
             // Virtual device mencakup ultrawide 0.5x.
             capability.minFactor = 0.5
         }
@@ -121,6 +121,26 @@ final class ZoomController {
     @Published private(set) var fallbackNote: String?
 
     var curve = ZoomCurve()
+
+    /// True bila device AKTIF adalah virtual. PERBAIKAN 13 Des 2026:
+    /// keputusan pindah lensa dulu bercabang pada ada-tidaknya virtual
+    /// device di perangkat, padahal mode Video kini memakai kamera
+    /// fisik (untuk 4K/60) — tap 0.5x di sana harus rekonfigurasi,
+    /// bukan ramp yang terjepit di 1.0x.
+    private(set) var activeDeviceIsVirtual = false
+    /// Skala faktor UI terhadap videoZoomFactor device aktif: 0,5 pada
+    /// ultrawide fisik (device 1.0x = FOV 0.5x), 1 di tempat lain.
+    private(set) var uiZoomScale: Double = 1.0
+
+    func noteActiveDevice(isVirtual: Bool, uiZoomScale: Double) {
+        activeDeviceIsVirtual = isVirtual
+        self.uiZoomScale = uiZoomScale
+    }
+
+    /// Sinkronkan faktor UI tanpa ramp (setelah rekonfigurasi device).
+    func syncFactor(_ factor: Double) {
+        self.factor = factor
+    }
 
     /// Rentang zoom aktif untuk perangkat yang sedang dipakai.
     var range: ClosedRange<Double> {
@@ -145,15 +165,19 @@ final class ZoomController {
         // 0.5x, jadi jalur ultrawide normal tidak terpengaruh.
         let deviceLower = Double(device.minAvailableVideoZoomFactor)
         let deviceUpper = Double(device.maxAvailableVideoZoomFactor)
-        let lower = max(range.lowerBound, deviceLower)
-        let upper = min(range.upperBound, deviceUpper)
+        // Faktor UI dikonversi ke faktor device (ultrawide fisik:
+        // UI 0.5x = device 1.0x, UI 1.0x = device 2.0x digital).
+        let deviceTarget = target / uiZoomScale
+        let lower = max(range.lowerBound / uiZoomScale, deviceLower)
+        let upper = min(range.upperBound / uiZoomScale, deviceUpper)
         guard lower <= upper else { return false }
-        let clamped = min(max(target, lower), upper)
+        let clampedDevice = min(max(deviceTarget, lower), upper)
+        let clamped = clampedDevice * uiZoomScale
         let distance = abs(clamped - factor)
         let rate = curve.rampRate(forDistance: max(distance, 0.1))
         do {
             try device.lockForConfiguration()
-            device.ramp(toVideoZoomFactor: CGFloat(clamped), withRate: rate)
+            device.ramp(toVideoZoomFactor: CGFloat(clampedDevice), withRate: rate)
             device.unlockForConfiguration()
         } catch {
             // PERBAIKAN 10 Des 2026: JANGAN laporkan faktor baru bila kunci
@@ -189,7 +213,7 @@ final class ZoomController {
         switch lens {
         case .ultrawide:
             // Virtual device: ramp ke 0.5x = pindah lensa mulus.
-            if capability.hasVirtualDevice {
+            if activeDeviceIsVirtual {
                 // PERBAIKAN 10 Des 2026 (0.5x tidak pindah): verifikasi
                 // ramp BENAR-BENAR sampai 0.5x. setZoomFactor bisa menjepit
                 // target ke 1.0x (rentang perangkat aktif) atau gagal kunci
@@ -204,10 +228,8 @@ final class ZoomController {
                 return true
             }
             if isRecording {
-                // Fallback jujur: zoom digital ke batas bawah perangkat aktif.
-                fallbackNote = "Ultrawide tidak tersedia — zoom digital ke "
-                    + "\(String(format: "%.1f", device.minAvailableVideoZoomFactor))x"
-                setZoomFactor(Double(device.minAvailableVideoZoomFactor), on: device)
+                // Kamera fisik tidak bisa ganti lensa di tengah rekaman.
+                fallbackNote = "0.5x tidak bisa saat merekam di kamera fisik — hentikan rekaman dulu."
                 return false
             }
             // PERBAIKAN 10 Des 2026: propagasikan hasil closure — bila
@@ -222,11 +244,19 @@ final class ZoomController {
             }
             return switched
         case .wide:
-            if capability.hasVirtualDevice {
+            if activeDeviceIsVirtual {
                 setZoomFactor(1.0, on: device)
                 return true
             }
             if isRecording {
+                if uiZoomScale < 1 {
+                    fallbackNote = "Kembali ke 1x tidak bisa saat merekam di kamera fisik — hentikan rekaman dulu."
+                    return false
+                }
+                setZoomFactor(1.0, on: device)
+                return true
+            }
+            if uiZoomScale >= 1 {
                 setZoomFactor(1.0, on: device)
                 return true
             }
@@ -237,7 +267,7 @@ final class ZoomController {
             }
             return switched
         case .tele:
-            if capability.hasVirtualDevice {
+            if activeDeviceIsVirtual {
                 // Ambang tele virtual device biasanya ~2x–3x; ramp ke 3x.
                 setZoomFactor(min(3.0, range.upperBound), on: device)
                 return true

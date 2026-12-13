@@ -51,6 +51,9 @@ final class VideoFrameProcessor: NSObject, ObservableObject, AVCaptureVideoDataO
     /// True bila perangkat tier Lite (filter berat disederhanakan).
     var isLite: Bool = false
     var histogramEnabled: Bool = false
+    /// True bila Soft EIS/Horizon aktif: preview olahan + pipeline
+    /// rekaman harus jalan supaya koreksi kontinu terlihat dan terbakar.
+    var stabilizationActive: Bool = false
     var isFrontCamera: Bool = false
     var mirrorEnabled: Bool = false
 
@@ -65,11 +68,10 @@ final class VideoFrameProcessor: NSObject, ObservableObject, AVCaptureVideoDataO
     /// Nil = tidak merekam via pipeline (jalur MovieFileOutput M1/M2).
     var recordingFrameHandler: ((CIImage, CMTime) -> Void)?
 
-    /// Rotasi koreksi stabilisasi (derajat) yang dibakar ke frame REKAMAN
-    /// pipeline saja (M3 — menutup catatan M2 "koreksi digital ke frame
-    /// rekaman belum"). Preview TIDAK memakai nilai ini (preview diputar
-    /// di level UIView oleh CameraView) — supaya tidak dobel rotasi.
-    /// Diatur CaptureEngine dari StabilizationEngine (0 di mode Hardware).
+    /// Koreksi visual stabilisasi (derajat positif = searah jarum jam)
+    /// yang dibakar ke frame rekaman pipeline. Preview memakai nilai
+    /// yang sama lewat ProcessedPreviewView/CameraView. Diatur
+    /// CaptureEngine dari StabilizationEngine (0 di mode Hardware).
     var recordingRotationDegrees: Double = 0
 
     /// Denoise untuk frame rekaman (M3): true = pakai
@@ -237,6 +239,7 @@ final class VideoFrameProcessor: NSObject, ObservableObject, AVCaptureVideoDataO
     /// standar dipakai dan output ini tidak ditambahkan ke sesi).
     var needsProcessing: Bool {
         histogramEnabled
+            || stabilizationActive
             || mode == .cinematic
             || mode == .filter
             || activeFilter != .natural
@@ -338,7 +341,10 @@ final class VideoFrameProcessor: NSObject, ObservableObject, AVCaptureVideoDataO
         // Saat merekam via pipeline, flag recordingDenoiseEnabled boleh
         // mematikan langkah ini (degradasi level 1 pipeline); di luar
         // rekaman, flag itu tidak berpengaruh.
+        // Preview Cinematic melewati denoise full-res (biaya besar,
+        // efek visual kecil); rekaman pipeline tetap memakainya.
         let denoiseActive = cinematic.denoise.enabled
+            && (mode != .cinematic || recordingFrameHandler != nil)
             && (recordingFrameHandler == nil || recordingDenoiseEnabled)
         if denoiseActive {
             image = FilterPipeline.applyDenoise(to: image, settings: cinematic.denoise)
@@ -370,9 +376,13 @@ final class VideoFrameProcessor: NSObject, ObservableObject, AVCaptureVideoDataO
         // UIView oleh CameraView — supaya tidak dobel rotasi).
         if let recordingFrameHandler {
             var recordingImage = image
-            if recordingRotationDegrees != 0 {
+            if stabilizationActive, recordingRotationDegrees != 0 {
+                // Kamera depan tercermin membalik arah visual koreksi.
+                let visualCorrection = isFrontCamera && mirrorEnabled
+                    ? -recordingRotationDegrees
+                    : recordingRotationDegrees
                 recordingImage = Self.applyRecordingRotation(
-                    to: recordingImage, degrees: recordingRotationDegrees
+                    to: recordingImage, visualCorrectionDegrees: visualCorrection
                 )
             }
             recordingFrameHandler(
@@ -405,20 +415,22 @@ final class VideoFrameProcessor: NSObject, ObservableObject, AVCaptureVideoDataO
         onNewFrame?()
     }
 
-    /// Rotasi koreksi stabilisasi untuk frame rekaman: putar di sekitar
-    /// tengah frame + skala sedikit untuk menutup sudut kosong (rumus yang
-    /// sama dengan rotasi preview di CameraView: 1 + 0,15 × |rot|/45).
+    /// Rotasi koreksi stabilisasi untuk frame rekaman. CIImage y-up:
+    /// tanda dibalik dari koreksi visual searah jarum jam. Skala
+    /// penutup sudut eksak cos|θ| + r·sin|θ|, lalu crop kembali ke
+    /// extent asal supaya pipeline tidak mengecilkan frame.
     private static func applyRecordingRotation(
-        to image: CIImage, degrees: Double
+        to image: CIImage, visualCorrectionDegrees: Double
     ) -> CIImage {
         let extent = image.extent
-        let radians = CGFloat(degrees) * .pi / 180
-        let cornerScale = 1 + 0.15 * min(abs(degrees) / 45, 1)
+        let radians = -CGFloat(visualCorrectionDegrees) * .pi / 180
+        let aspect = max(extent.width / extent.height, extent.height / extent.width)
+        let cornerScale = cos(abs(radians)) + aspect * sin(abs(radians))
         let transform = CGAffineTransform(translationX: -extent.midX, y: -extent.midY)
             .concatenating(CGAffineTransform(rotationAngle: radians))
             .concatenating(CGAffineTransform(scaleX: cornerScale, y: cornerScale))
             .concatenating(CGAffineTransform(translationX: extent.midX, y: extent.midY))
-        return image.transformed(by: transform)
+        return image.transformed(by: transform).cropped(to: extent)
     }
 
     nonisolated func captureOutput(

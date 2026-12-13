@@ -38,10 +38,11 @@ private struct WeakBokeh: @unchecked Sendable {
 final class BokehEngine: NSObject, ObservableObject {
     // MARK: - Pengukuran (dipublikasi ke UI — jujur, bukan klaim)
 
-    /// FPS pemrosesan bokeh yang terukur (rolling average 2 detik).
-    @Published private(set) var measuredFPS: Double = 0
-    /// Lebar input segmentasi aktif (px). Turun adaptif bila fps rendah.
-    @Published private(set) var segmentationWidth: Int = 720
+    /// FPS pemrosesan bokeh yang terukur. Nil = masih mengukur (panel
+    /// menampilkan "mengukur…", bukan "0 fps" yang ambigu).
+    @Published private(set) var measuredFPS: Double?
+    /// Sisi panjang input segmentasi aktif (px). Turun adaptif bila fps rendah.
+    @Published private(set) var segmentationLongSide: Int = 960
     /// True bila resolusi sudah diturunkan dari awal karena fps rendah.
     @Published private(set) var isDegraded: Bool = false
     /// Kotak wajah terdeteksi (koordinat ternormalisasi 0–1, origin kiri-atas
@@ -62,7 +63,7 @@ final class BokehEngine: NSObject, ObservableObject {
     /// dibaca/ditulis dari antrean itu — dipakai untuk meng-gate hop
     /// MainActor supaya @Published tidak dipublikasi tiap frame dan
     /// menginvalidasi seluruh CameraView 30–60x/dtk.
-    private var lastPublishedFPS: Double = 0
+    private var lastPublishedFPS: Double?
     private var lastPublishedError: String?
     private var lastPublishedFaceRects: [CGRect] = []
 
@@ -72,18 +73,21 @@ final class BokehEngine: NSObject, ObservableObject {
     static let targetFPS: Double = 24
     /// Di atas ini selama 5 detik → coba naik resolusi lagi.
     static let recoverFPS: Double = 28
-    /// Lebar segmentasi per tingkat (AI mulai 720, Lite mulai 480).
-    static let resolutionSteps = [720, 480, 360, 240]
+    /// Sisi panjang segmentasi per tingkat (AI mulai 960 = 540×960 pada
+    /// potret 9:16, Lite mulai 720). Versi lama memakai lebar 720 =
+    /// 720×1280, jauh lebih berat dari label "720p"-nya.
+    static let resolutionSteps = [960, 720, 540, 360]
 
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     /// State internal — HANYA disentuh dari antrean pemrosesan (satu antrean).
     private var frameTimes: [Date] = []
-    private var currentWidth = 720
+    private var currentLongSide = 960
     private var lastFaceDetection = Date.distantPast
     private var belowTargetSince: Date?
     private var aboveRecoverSince: Date?
     private var resetRequested = true
-    private var initialWidth = 720
+    private let resetLock = NSLock()
+    private var initialLongSide = 960
 
     // MARK: - Aperture → blur
 
@@ -112,14 +116,14 @@ final class BokehEngine: NSObject, ObservableObject {
         let start = Date()
         defer { recordFrameTime(start, engine: engine) }
 
-        if resetRequested {
-            resetRequested = false
-            initialWidth = engine == .ai ? 720 : 480
-            currentWidth = initialWidth
+        if consumeResetRequest() {
+            initialLongSide = engine == .ai ? 960 : 720
+            currentLongSide = initialLongSide
             frameTimes.removeAll()
             belowTargetSince = nil
             aboveRecoverSince = nil
-            publish(width: currentWidth, degraded: false, fps: 0)
+            lastPublishedFPS = nil
+            publish(longSide: currentLongSide, degraded: false, fps: nil)
         }
 
         // Orientasi dulu: segmentasi jalan pada gambar yang SUDAH
@@ -127,8 +131,9 @@ final class BokehEngine: NSObject, ObservableObject {
         // hasil — bukan pada buffer mentah landscape.
         let source = CIImage(cvPixelBuffer: pixelBuffer).oriented(orientation)
 
-        // 1. Downscale input ke resolusi segmentasi aktif.
-        let scale = CGFloat(currentWidth) / source.extent.width
+        // 1. Downscale input ke resolusi segmentasi aktif (sisi panjang).
+        let sourceLongSide = max(source.extent.width, source.extent.height)
+        let scale = CGFloat(currentLongSide) / sourceLongSide
         let small = source.transformed(
             by: CGAffineTransform(scaleX: scale, y: scale)
         )
@@ -140,7 +145,7 @@ final class BokehEngine: NSObject, ObservableObject {
         // 2. Person segmentation (Vision). Gambar sudah terorientasi,
         //    jadi handler memakai orientasi .up.
         let request = VNGeneratePersonSegmentationRequest()
-        request.qualityLevel = engine == .ai ? .balanced : .fast
+        request.qualityLevel = engine == .ai && currentLongSide > 720 ? .balanced : .fast
         let handler = VNImageRequestHandler(
             cvPixelBuffer: smallBuffer,
             orientation: .up,
@@ -187,9 +192,9 @@ final class BokehEngine: NSObject, ObservableObject {
         let blended = Self.blendForeground(source, background: blurred, mask: mask)
             .cropped(to: source.extent)
 
-        // 4. Face tracking (di-throttle: maks 1x per 150 ms).
+        // 4. Face tracking (di-throttle: maks 1x per 250 ms, antrean sama).
         if faceTrackingEnabled,
-           Date().timeIntervalSince(lastFaceDetection) > 0.15 {
+           Date().timeIntervalSince(lastFaceDetection) > 0.25 {
             lastFaceDetection = Date()
             detectFaces(in: smallBuffer)
         }
@@ -235,7 +240,9 @@ final class BokehEngine: NSObject, ObservableObject {
     /// faceRects TIDAK dihapus — itu inti should-have "face tracking tetap
     /// aktif saat ganti lensa".
     func resetMeasurement() {
+        resetLock.lock()
         resetRequested = true
+        resetLock.unlock()
         let box = WeakBokeh(engine: self)
         Task { @MainActor in
             guard let engine = box.engine else { return }
@@ -322,36 +329,51 @@ final class BokehEngine: NSObject, ObservableObject {
     private func recordFrameTime(_ start: Date, engine: EngineTier) {
         let now = Date()
         frameTimes.append(now)
-        frameTimes.removeAll { now.timeIntervalSince($0) > 2 }
-        let count = frameTimes.count
-        guard count >= 10 else { return }
-        let span = now.timeIntervalSince(frameTimes.first ?? now)
+        frameTimes.removeAll { now.timeIntervalSince($0) > 3 }
+        // PERBAIKAN 13 Des 2026 (panel selamanya "0 fps"): versi lama
+        // menuntut 10 frame selesai dalam 2 detik sebelum FPS/adaptasi
+        // dievaluasi — di bawah ±4,5 fps keduanya mati total dan
+        // resolusi tidak pernah turun. Sekarang FPS dihitung dari
+        // minimal 2 frame dan adaptasi berbasis waktu berlalu.
+        guard frameTimes.count >= 2,
+              let first = frameTimes.first else { return }
+        let span = now.timeIntervalSince(first)
         guard span > 0 else { return }
-        let fps = Double(count - 1) / span
+        let fps = Double(frameTimes.count - 1) / span
 
         let steps = Self.resolutionSteps
-        guard let index = steps.firstIndex(of: currentWidth) else { return }
+        guard let index = steps.firstIndex(of: currentLongSide) else { return }
 
         if fps < Self.targetFPS {
+            aboveRecoverSince = nil
             if belowTargetSince == nil { belowTargetSince = now }
             if let since = belowTargetSince,
-               now.timeIntervalSince(since) > 2,
+               now.timeIntervalSince(since) > 1.5,
                index + 1 < steps.count {
-                currentWidth = steps[index + 1]
+                currentLongSide = steps[index + 1]
                 belowTargetSince = nil
-                publish(width: currentWidth, degraded: currentWidth != initialWidth, fps: fps)
+                publish(
+                    longSide: currentLongSide,
+                    degraded: currentLongSide != initialLongSide,
+                    fps: fps
+                )
             } else {
                 publishFPS(fps)
             }
         } else {
             belowTargetSince = nil
-            if fps > Self.recoverFPS, index > 0 {
+            if fps > Self.recoverFPS, index > 0,
+               steps[index - 1] <= initialLongSide {
                 if aboveRecoverSince == nil { aboveRecoverSince = now }
                 if let since = aboveRecoverSince,
                    now.timeIntervalSince(since) > 5 {
-                    currentWidth = steps[index - 1]
+                    currentLongSide = steps[index - 1]
                     aboveRecoverSince = nil
-                    publish(width: currentWidth, degraded: currentWidth != initialWidth, fps: fps)
+                    publish(
+                        longSide: currentLongSide,
+                        degraded: currentLongSide != initialLongSide,
+                        fps: fps
+                    )
                 } else {
                     publishFPS(fps)
                 }
@@ -362,13 +384,21 @@ final class BokehEngine: NSObject, ObservableObject {
         }
     }
 
+    private func consumeResetRequest() -> Bool {
+        resetLock.lock()
+        defer { resetLock.unlock() }
+        let requested = resetRequested
+        resetRequested = false
+        return requested
+    }
+
     // MARK: - Publikasi ke MainActor
 
-    private func publish(width: Int, degraded: Bool, fps: Double) {
+    private func publish(longSide: Int, degraded: Bool, fps: Double?) {
         lastPublishedFPS = fps
         let box = WeakBokeh(engine: self)
         Task { @MainActor in
-            box.engine?.segmentationWidth = width
+            box.engine?.segmentationLongSide = longSide
             box.engine?.isDegraded = degraded
             box.engine?.measuredFPS = fps
         }
@@ -379,7 +409,7 @@ final class BokehEngine: NSObject, ObservableObject {
         // dipanggil tiap frame — hanya hop ke MainActor bila fps berubah
         // ≥0,5 (panel Cinematic menampilkan 1 desimal, jadi selisih ini
         // tidak terlihat).
-        guard abs(fps - lastPublishedFPS) >= 0.5 else { return }
+        if let lastPublishedFPS, abs(fps - lastPublishedFPS) < 0.5 { return }
         lastPublishedFPS = fps
         let box = WeakBokeh(engine: self)
         Task { @MainActor in

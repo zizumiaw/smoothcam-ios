@@ -94,8 +94,18 @@ final class VideoRecordingPipeline: NSObject {
 
     // MARK: - State (hanya disentuh di antrean pipeline, kecuali start/finish)
 
-    private(set) var stats = VideoPipelineStats()
+    private let statsLock = NSLock()
+    private var _stats = VideoPipelineStats()
+    /// Snapshot statistik aman dibaca dari MainActor.
+    var stats: VideoPipelineStats {
+        get { statsLock.withLock { _stats } }
+        set { statsLock.withLock { _stats = newValue } }
+    }
     private(set) var isActive = false
+    /// Gerbang latest-wins: satu frame render writer pada satu waktu.
+    private let inFlightLock = NSLock()
+    private var frameInFlight = false
+    private var droppedBeforeQueue = 0
 
     private let pipelineQueue = DispatchQueue(
         label: "com.xel.liquidcam.video-pipeline", qos: .userInitiated
@@ -258,8 +268,35 @@ final class VideoRecordingPipeline: NSObject {
     /// antrean pipeline. Frame yang datang saat input belum siap DIBUANG
     /// (dihitung, bukan di-antre tanpa batas — antrean menumpuk = lag).
     func appendProcessedFrame(_ image: CIImage, at presentationTime: CMTime) {
+        // PERBAIKAN 13 Des 2026: jangan antre tanpa batas bila render
+        // writer lebih lambat dari frame masuk — frame terbaru menang,
+        // yang datang saat sibuk dibuang dan dihitung.
+        let accepted = inFlightLock.withLock { () -> Bool in
+            if frameInFlight {
+                droppedBeforeQueue += 1
+                return false
+            }
+            frameInFlight = true
+            return true
+        }
+        guard accepted else { return }
         pipelineQueue.async { [weak self] in
-            self?.appendFrameOnQueue(image, at: presentationTime)
+            guard let self else { return }
+            defer {
+                self.inFlightLock.withLock { self.frameInFlight = false }
+            }
+            let dropped = self.inFlightLock.withLock { () -> Int in
+                let value = self.droppedBeforeQueue
+                self.droppedBeforeQueue = 0
+                return value
+            }
+            if dropped > 0 {
+                self.stats.framesReceived += dropped
+                self.stats.framesDropped += dropped
+                self.windowReceived += dropped
+                self.windowDropped += dropped
+            }
+            self.appendFrameOnQueue(image, at: presentationTime)
         }
     }
 
