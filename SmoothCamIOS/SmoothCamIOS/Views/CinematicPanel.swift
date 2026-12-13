@@ -16,10 +16,15 @@ struct CinematicPanel: View {
     var effectiveEngine: EngineTier
     /// True bila perangkat tier Lite (rentang bukaan dijepit).
     var isLite: Bool = false
-    var measuredFPS: Double = 0
-    var segmentationWidth: Int = 720
+    /// Nil = masih mengukur; panel tidak lagi menampilkan "0 fps" yang
+    /// ambigu antara belum mengukur, terlalu lambat, dan gagal.
+    var measuredFPS: Double?
+    /// Sisi panjang input segmentasi (px), mis. 960 untuk 540×960.
+    var segmentationLongSide: Int = 960
     var isDegraded: Bool = false
     var bokehError: String?
+    /// Alasan preview olahan/bokeh tidak aktif, bila ada.
+    var processingError: String?
     var clarity: Double = 0.75
     /// Dipanggil saat mesin diubah (disimpan ke AppPreferences.engineOverride).
     var onEngineChange: ((EngineTier?) -> Void)?
@@ -38,7 +43,7 @@ struct CinematicPanel: View {
 
     var body: some View {
         DSGlass.panel(clarity: clarity) {
-            VStack(spacing: .dsSpace3) {
+            VStack(spacing: .dsSpace2) {
             // --- Bukaan virtual.
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
@@ -153,7 +158,7 @@ struct CinematicPanel: View {
             HStack(spacing: .dsSpace2) {
                 Image(systemName: "gauge.with.dots.needle.33percent")
                     .foregroundStyle(Color.dsTextMuted)
-                Text("Bokeh: \(String(format: "%.0f", measuredFPS)) fps · segmentasi \(segmentationWidth)p")
+                Text(bokehStatusText)
                     .font(.dsMonoSmall)
                     .foregroundStyle(Color.dsTextMuted)
                 if isDegraded {
@@ -163,15 +168,30 @@ struct CinematicPanel: View {
                 }
                 Spacer()
             }
-            if let bokehError {
+            if let processingError {
+                Text("Bokeh tidak aktif: \(processingError)")
+                    .font(.dsCaption)
+                    .foregroundStyle(Color.dsDanger)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else if let bokehError {
                 Text(bokehError)
                     .font(.dsCaption)
                     .foregroundStyle(Color.dsDanger)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             }
-            .padding(.dsSpace4)
+            .padding(.dsSpace3)
         }
+    }
+
+    private var bokehStatusText: String {
+        if processingError != nil {
+            return "Bokeh: mati · segmentasi \(segmentationLongSide)p"
+        }
+        guard let measuredFPS else {
+            return "Bokeh: mengukur… · segmentasi \(segmentationLongSide)p"
+        }
+        return "Bokeh: \(String(format: "%.0f", measuredFPS)) fps · segmentasi \(segmentationLongSide)p"
     }
 
     private var blurDescription: String {

@@ -229,7 +229,7 @@ struct DiagnosticsView: View {
                 reportRow(label: "Resolusi maks", value: profile.maxVideoResolution)
                 reportRow(label: "FPS maks", value: "\(profile.maxFPS)")
                 reportRow(
-                    label: "4K/60",
+                    label: "4K/60 kamera utama",
                     value: profile.supports4K60 ? "Didukung" : "Tidak didukung",
                     isWarning: !profile.supports4K60
                 )

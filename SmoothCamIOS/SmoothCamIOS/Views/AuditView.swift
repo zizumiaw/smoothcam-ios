@@ -108,7 +108,7 @@ struct AuditView: View {
                     .background(Color.dsAccentSoft, in: .capsule)
                     .foregroundStyle(Color.dsAccent)
             }
-            Text("Resolusi tertinggi \(profile.maxVideoResolution) · \(profile.maxFPS) fps · \(profile.supports4K60 ? "4K/60 didukung" : "4K/60 tidak didukung")")
+            Text("Resolusi tertinggi \(profile.maxVideoResolution) · \(profile.maxFPS) fps · \(profile.supports4K60 ? "4K/60 kamera utama didukung" : "4K/60 kamera utama tidak didukung")")
                 .font(.dsFootnote)
                 .foregroundStyle(Color.dsTextMuted)
             if !profile.hasGyroscope {

@@ -592,7 +592,7 @@ struct CameraView: View {
                     photosDeniedBanner
                         .padding(.top, .dsSpace2)
                 }
-                Spacer()
+                Spacer(minLength: 0)
                 if let toast = engine.toastMessage {
                     Text(toast)
                         .font(.dsFootnote)
@@ -604,7 +604,14 @@ struct CameraView: View {
                 }
                 sideButtons
                 bottomControls
+                    .layoutPriority(1)
             }
+            // PERBAIKAN 13 Des 2026 (shutter hilang saat panel Cinematic
+            // terbuka): panel lama bersifat kaku sehingga VStack yang
+            // luber terpusat vertikal dan membuang shutter ke luar layar.
+            // Jangkar bawah membuat luberan ekstrem pergi ke atas; panel
+            // sendiri kini satu-satunya elemen yang menyusut/scroll.
+            .frame(maxHeight: .infinity, alignment: .bottom)
 
             // Error konfigurasi (mis. tidak ada kamera — Simulator):
             // tampilkan pesannya, bukan preview hitam tanpa penjelasan.
@@ -657,12 +664,15 @@ struct CameraView: View {
         }
     }
 
-    /// Rotasi koreksi preview untuk Soft EIS / Horizon Lock (gyro).
+    /// Koreksi visual Horizon/Soft EIS: derajat positif = putar konten
+    /// searah jarum jam. Kamera depan yang dicerminkan membalik arah
+    /// visual, jadi tandanya dibalik sebelum diteruskan ke preview.
     /// Hardware mode: 0 (stabilisasi AVFoundation yang bekerja).
     private var previewRotationDegrees: Double {
         switch stabilization.mode {
         case .softEIS, .horizon45, .horizon360:
-            return stabilization.horizonRotationDegrees
+            let mirrorFlip = engine.isFrontCamera && engine.mirrorEnabled ? -1.0 : 1.0
+            return stabilization.horizonRotationDegrees * mirrorFlip
         case .hardware:
             return 0
         }
@@ -823,8 +833,16 @@ struct CameraView: View {
 
     // MARK: - Kontrol bawah
 
+    /// True bila ada panel konteks yang memakan ruang vertikal. Dipakai
+    /// untuk mengecilkan roda zoom/shutter hanya selama panel tampil;
+    /// tampilan Foto/Video tanpa panel tetap seperti v8.
+    private var hasModePanel: Bool {
+        showStabilizationPanel || engine.mode == .cinematic
+            || engine.mode == .pro || engine.mode == .filter
+    }
+
     private var bottomControls: some View {
-        VStack(spacing: .dsSpace4) {
+        VStack(spacing: .dsSpace3) {
             modePanel
             HStack {
                 Spacer()
@@ -837,7 +855,8 @@ struct CameraView: View {
                     hasUltrawide: profile.lenses.contains(where: { $0.type == .ultrawide }),
                     curve: preferences.map { SettingsStore.zoomCurve(of: $0) } ?? ZoomCurve(),
                     onUltrawideTap: { switchToUltrawideWithTransition() },
-                    clarity: glassClarity
+                    clarity: glassClarity,
+                    diameter: hasModePanel ? 92 : 120
                 )
                 .disabled(engine.state != .ready)
             }
@@ -853,13 +872,36 @@ struct CameraView: View {
             )
             .padding(.horizontal, .dsSpace4)
             shutterButton
-                .padding(.bottom, .dsSpace7)
+                // Safe area bawah sudah memberi jarak dari home
+                // indicator; padding lama 32 pt ikut mendorong shutter
+                // keluar saat panel tinggi.
+                .padding(.bottom, .dsSpace4)
         }
     }
 
-    /// Panel konteks per mode (di atas roda zoom).
+    /// Panel konteks per mode (di atas roda zoom). Panel besar adalah
+    /// satu-satunya bagian kontrol bawah yang boleh menyusut: bila ruang
+    /// sisa tidak cukup, isinya scroll internal dan shutter/carousel
+    /// tetap di layar. FilterPicker dikecualikan karena tingginya tetap
+    /// 120 pt dan sudah berupa ScrollView horizontal.
     @ViewBuilder
     private var modePanel: some View {
+        if engine.mode == .filter && !showStabilizationPanel {
+            modePanelContent
+        } else {
+            ViewThatFits(in: .vertical) {
+                modePanelContent
+                ScrollView(.vertical, showsIndicators: true) {
+                    modePanelContent
+                }
+                .frame(minHeight: 150)
+                .scrollBounceBehavior(.basedOnSize)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var modePanelContent: some View {
         if showStabilizationPanel {
             StabilizationPanel(
                 mode: Binding(
@@ -888,9 +930,11 @@ struct CameraView: View {
                     effectiveEngine: effectiveEngine,
                     isLite: isLiteTier,
                     measuredFPS: bokeh.measuredFPS,
-                    segmentationWidth: bokeh.segmentationWidth,
+                    segmentationLongSide: bokeh.segmentationLongSide,
                     isDegraded: bokeh.isDegraded,
                     bokehError: bokeh.lastError,
+                    processingError: engine.processedPreviewFailureReason
+                        ?? processor.processingError,
                     clarity: glassClarity,
                     onEngineChange: { tier in
                         guard let preferences else { return }
@@ -979,9 +1023,9 @@ struct CameraView: View {
         )
     }
 
-    /// Ø64 saat panel Pro/Filter aktif (memberi ruang), else Ø72.
+    /// Ø64 saat panel konteks aktif (memberi ruang), else Ø72.
     private var shutterDiameter: CGFloat {
-        engine.mode == .pro || engine.mode == .filter ? 64 : 72
+        hasModePanel ? 64 : 72
     }
 
     private func shutterTapped() {
@@ -1065,11 +1109,16 @@ struct CameraPreviewView: UIViewRepresentable {
             connection.isVideoMirrored = wantMirror
             context.coordinator.lastMirrorApplied = wantMirror
         }
-        // Rotasi koreksi Soft EIS / Horizon (di sekitar tengah view) +
-        // sedikit zoom untuk menutup sudut kosong.
+        // Rotasi koreksi Soft EIS / Horizon (di sekitar tengah view).
+        // UIKit y-down: sudut positif = searah jarum jam, sesuai definisi
+        // koreksi visual StabilizationEngine. Skala penutup sudut eksak
+        // untuk aspek bounds: cos|θ| + r·sin|θ|.
         if rotationDegrees != 0 {
             let radians = CGFloat(rotationDegrees) * .pi / 180
-            let cornerScale = 1 + 0.15 * min(abs(rotationDegrees) / 45, 1)
+            let width = max(uiView.bounds.width, 1)
+            let height = max(uiView.bounds.height, 1)
+            let aspect = max(width / height, height / width)
+            let cornerScale = cos(abs(radians)) + aspect * sin(abs(radians))
             uiView.transform = CGAffineTransform(rotationAngle: radians)
                 .scaledBy(x: cornerScale, y: cornerScale)
         } else {

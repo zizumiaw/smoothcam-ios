@@ -49,7 +49,7 @@ struct LevelerView: View {
                 Rectangle()
                     .fill(isLevel ? Color.dsLevelOK : Color.dsLevelTilt)
                     .frame(width: 120, height: 2)
-                    .rotationEffect(.degrees(isHorizon360 ? rollDegrees : clampedRoll))
+                    .rotationEffect(.degrees(isHorizon360 ? -rollDegrees : -clampedRoll))
                 // Titik tengah.
                 Circle()
                     .fill(isLevel ? Color.dsLevelOK : Color.dsLevelTilt)

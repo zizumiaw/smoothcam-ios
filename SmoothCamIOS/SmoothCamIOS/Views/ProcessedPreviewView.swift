@@ -15,10 +15,9 @@ import SwiftUI
 
 struct ProcessedPreviewView: UIViewRepresentable {
     let processor: VideoFrameProcessor
-    /// Rotasi koreksi preview (derajat) untuk Soft EIS / Horizon Lock —
-    /// memutar gambar olahan berlawanan arah miring supaya horizon tampak
-    /// level (WYSIWYG dengan videoRotationAngle di rekaman). 0 = tanpa rotasi.
-    /// TANDA rotasi harus diverifikasi di perangkat (lihat build-log M2).
+    /// Koreksi visual Soft EIS / Horizon Lock (derajat positif = putar
+    /// konten searah jarum jam). CIImage y-up memakai tanda berlawanan
+    /// saat menggambar. 0 = tanpa rotasi.
     var rotationDegrees: Double = 0
     /// Dipanggil dengan titik tap DALAM koordinat view (0–1, origin kiri-atas).
     var onTap: ((CGPoint) -> Void)?
@@ -65,7 +64,10 @@ struct ProcessedPreviewView: UIViewRepresentable {
 
     func updateUIView(_ uiView: MTKView, context: Context) {
         context.coordinator.onTap = onTap
-        context.coordinator.rotationDegrees = rotationDegrees
+        if context.coordinator.rotationDegrees != rotationDegrees {
+            context.coordinator.rotationDegrees = rotationDegrees
+            uiView.setNeedsDisplay()
+        }
     }
 
     func makeCoordinator() -> Coordinator {
@@ -144,10 +146,16 @@ struct ProcessedPreviewView: UIViewRepresentable {
                 .concatenating(translate)
 
             // Rotasi koreksi (Soft EIS / Horizon) mengelilingi tengah
-            // drawable + sedikit zoom untuk menutup sudut kosong.
+            // drawable. CIImage y-up: tanda dibalik dari koreksi visual
+            // searah jarum jam. Skala penutup sudut eksak untuk aspek
+            // drawable: cos|θ| + r·sin|θ|.
             if rotationDegrees != 0 {
-                let radians = CGFloat(rotationDegrees) * .pi / 180
-                let cornerScale = 1 + 0.15 * min(abs(rotationDegrees) / 45, 1)
+                let radians = -CGFloat(rotationDegrees) * .pi / 180
+                let aspect = max(
+                    drawableSize.width / drawableSize.height,
+                    drawableSize.height / drawableSize.width
+                )
+                let cornerScale = cos(abs(radians)) + aspect * sin(abs(radians))
                 let cx = drawableSize.width / 2
                 let cy = drawableSize.height / 2
                 let aboutCenter = CGAffineTransform(translationX: -cx, y: -cy)

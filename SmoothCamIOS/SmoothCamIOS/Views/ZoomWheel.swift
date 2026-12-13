@@ -22,12 +22,13 @@ struct ZoomWheel: View {
     /// Dipanggil saat pengguna mengetuk chip 0.5x (pindah lensa).
     var onUltrawideTap: (() -> Void)?
     var clarity: Double = 0.75
+    /// Diameter dial; CameraView mengecilkannya saat panel mode terbuka
+    /// supaya shutter tidak terdorong keluar layar.
+    var diameter: CGFloat = 120
 
     @State private var isDragging = false
     @State private var lastHapticStep = 0
     @State private var dragStartFactor: Double = 1.0
-
-    private var diameter: CGFloat { 120 }
     private var atOpticalLimit: Bool {
         factor >= range.upperBound - 0.01 || factor <= range.lowerBound + 0.01
     }
