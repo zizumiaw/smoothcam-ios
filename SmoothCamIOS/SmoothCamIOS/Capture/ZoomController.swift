@@ -1,4 +1,4 @@
-// ZoomController.swift — S08: roda zoom + ultrawide 0.5x iOS +
+// ZoomController.swift — S08: slider zoom + ultrawide 0.5x iOS +
 // pindah lensa mulus saat merekam (F05).
 //
 // PERBEDAAN JUJUR (disetujui xel): ultrawide iOS adalah 0.5x, bukan 0.6x
@@ -15,47 +15,115 @@
 import AVFoundation
 import Foundation
 
-/// Kurva ramp zoom kustom — tersimpan di AppPreferences.zoomCurveJSON
-/// (should-have "Kurva zoom kustom", dibangun di M2 karena dipakai roda zoom).
-struct ZoomCurve: Codable {
-    enum CurveType: String, Codable {
-        case linear, easeInOut, easeOut
+/// Kurva zoom — tersimpan di AppPreferences.zoomCurveJSON, diatur di
+/// Pengaturan > Zoom (seksi kurva zoom).
+///
+/// PERBAIKAN 13 Des 2026 (slider zoom + menu setting kurva, instruksi
+/// xel): tipe kurva lama (linear/easeInOut/easeOut, selalu skala log,
+/// tanpa UI setting) diganti tiga kurva pemetaan posisi slider → faktor
+/// yang benar-benar berbeda rasa:
+/// - linear: faktor sebanding posisi slider.
+/// - smooth ("Halus"): pangkat 1,6 di skala log — presisi halus di
+///   zoom rendah, makin cepat di zoom tinggi.
+/// - exponential ("Eksponensial"): logaritmik murni — rasio zoom
+///   konstan per geseran yang sama.
+/// JSON lama (easeInOut/easeOut) tetap ter-decode sebagai .smooth dan
+/// kunci yang hilang jatuh ke default, jadi preferensi tersimpan tidak
+/// pernah gagal dibaca. Detent tap tidak lewat pemetaan ini (faktor
+/// disetel persis), jadi 0.5/1/2/5x selalu mendarat tepat.
+struct ZoomCurve: Codable, Equatable {
+    enum CurveType: String, Codable, CaseIterable {
+        case linear, smooth, exponential
     }
-    var type: CurveType = .easeInOut
-    /// Durasi ramp untuk perubahan zoom penuh (detik).
+    var type: CurveType = .smooth
+    /// Durasi ramp untuk perubahan zoom penuh (detik) — slider
+    /// "Kecepatan zoom" di Pengaturan.
     var durationSeconds: Double = 0.35
 
+    init(type: CurveType = .smooth, durationSeconds: Double = 0.35) {
+        self.type = type
+        self.durationSeconds = durationSeconds
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case type, durationSeconds
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let raw = try container.decodeIfPresent(String.self, forKey: .type)
+        switch raw {
+        case CurveType.linear.rawValue:
+            type = .linear
+        case CurveType.exponential.rawValue:
+            type = .exponential
+        default:
+            // "smooth", legacy "easeInOut"/"easeOut", atau kunci hilang.
+            type = .smooth
+        }
+        durationSeconds = try container.decodeIfPresent(
+            Double.self, forKey: .durationSeconds
+        ) ?? 0.35
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(type.rawValue, forKey: .type)
+        try container.encode(durationSeconds, forKey: .durationSeconds)
+    }
+
     /// Laju ramp (faktor zoom per detik) untuk perubahan sebesar `distance`.
-    /// Ease diwujudkan dengan laju awal yang lebih lambat — di sini
-    /// disederhanakan: laju rata-rata = distance / durasi; ramp AVCapture
-    /// sendiri sudah halus (linear), dan kurva penuh diterapkan di roda
-    /// zoom (pemetaan sudut → faktor) di UI.
+    /// Ease diwujudkan dengan laju puncak ~1,5x rata-rata; ramp
+    /// AVCapture sendiri linear, kurva penuh diterapkan di pemetaan
+    /// slider (mapSliderToFactor) di UI.
     func rampRate(forDistance distance: Double) -> Float {
         guard distance > 0, durationSeconds > 0 else { return 4 }
         switch type {
         case .linear:
             return Float(distance / durationSeconds)
-        case .easeInOut, .easeOut:
-            // Ease: laju puncak ~1,5x rata-rata, awal/akhir lebih lambat.
+        case .smooth, .exponential:
             return Float(distance / durationSeconds * 1.5)
         }
     }
 
-    /// Pemetaan nilai drag roda (0–1) ke faktor zoom — kurva diterapkan di sini.
-    func mapDragToFactor(_ t: Double, range: ClosedRange<Double>) -> Double {
-        let eased: Double
+    /// Pemetaan posisi slider (0–1) ke faktor zoom sesuai kurva.
+    func mapSliderToFactor(_ t: Double, range: ClosedRange<Double>) -> Double {
+        let clamped = min(max(t, 0), 1)
+        let lower = range.lowerBound
+        let upper = range.upperBound
+        guard upper > lower else { return lower }
         switch type {
         case .linear:
-            eased = t
-        case .easeInOut:
-            eased = t < 0.5 ? 2 * t * t : 1 - pow(-2 * t + 2, 2) / 2
-        case .easeOut:
-            eased = 1 - pow(1 - t, 3)
+            return lower + clamped * (upper - lower)
+        case .smooth:
+            let logLower = log(lower)
+            return exp(logLower + pow(clamped, 1.6) * (log(upper) - logLower))
+        case .exponential:
+            let logLower = log(lower)
+            return exp(logLower + clamped * (log(upper) - logLower))
         }
-        // Skala logaritmik: zoom terasa merata dari 0.5x ke maks.
-        let logMin = log(range.lowerBound)
-        let logMax = log(range.upperBound)
-        return exp(logMin + eased * (logMax - logMin))
+    }
+
+    /// Kebalikan mapSliderToFactor: faktor → posisi slider (0–1).
+    /// Dipakai posisi thumb + tick detent, jadi thumb selalu konsisten
+    /// dengan kurva aktif walau faktor berubah dari luar slider
+    /// (pindah lensa, ganti kamera, tap detent).
+    func mapFactorToSlider(_ factor: Double, range: ClosedRange<Double>) -> Double {
+        let lower = range.lowerBound
+        let upper = range.upperBound
+        guard upper > lower else { return 0 }
+        let clamped = min(max(factor, lower), upper)
+        switch type {
+        case .linear:
+            return (clamped - lower) / (upper - lower)
+        case .smooth:
+            let logLower = log(lower)
+            let fraction = (log(clamped) - logLower) / (log(upper) - logLower)
+            return pow(min(max(fraction, 0), 1), 1.0 / 1.6)
+        case .exponential:
+            let logLower = log(lower)
+            return (log(clamped) - logLower) / (log(upper) - logLower)
+        }
     }
 }
 
@@ -152,7 +220,7 @@ final class ZoomController {
     }
 
     /// Atur zoom dengan ramp halus (kurva dari preferensi).
-    /// Dipanggil dari roda zoom & tap 0.5x.
+    /// Dipanggil dari slider zoom & tap detent 0.5x.
     /// Mengembalikan true bila ramp benar-benar diterapkan ke perangkat.
     @discardableResult
     func setZoomFactor(_ target: Double, on device: AVCaptureDevice?) -> Bool {

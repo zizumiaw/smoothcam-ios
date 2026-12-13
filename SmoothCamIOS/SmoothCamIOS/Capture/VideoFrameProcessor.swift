@@ -417,20 +417,41 @@ final class VideoFrameProcessor: NSObject, ObservableObject, AVCaptureVideoDataO
 
     /// Rotasi koreksi stabilisasi untuk frame rekaman. CIImage y-up:
     /// tanda dibalik dari koreksi visual searah jarum jam. Skala
-    /// penutup sudut eksak cos|θ| + r·sin|θ|, lalu crop kembali ke
-    /// extent asal supaya pipeline tidak mengecilkan frame.
+    /// penutup sudut minimum eksak cos|θ| + max(r, 1/r)·sin|θ|
+    /// (r = W/H; untuk potret 9:16 pada 45° itu ≈1,96× — rumus
+    /// cos + (9/16)·sin ≈1,11× hanya menutup dua sudut, dua sudut
+    /// lain tetap hitam), lalu crop kembali ke rect frame.
+    ///
+    /// PERBAIKAN 13 Des 2026 (sudut hitam Horizon Lock): extent frame
+    /// masuk bisa berorigin bukan nol (hasil `oriented`/bokeh), dan
+    /// extent yang sampai ke VideoRecordingPipeline berperilaku
+    /// seperti bounding box hasil rotasi — `fitToVideoSize` lalu
+    /// meng-fit bbox itu scale-to-fill ke ukuran writer, mengecilkan
+    /// konten di bawah 1× (terukur 0,81–0,90× pada rekaman xel) dan
+    /// menyisakan sudut hitam besar. Sekarang frame dinormalisasi ke
+    /// rect origin-nol dulu, dirotasi+diskala mengelilingi tengahnya,
+    /// dan di-crop eksplisit ke rect origin-nol itu, sehingga extent
+    /// yang dikirim ke pipeline selalu persis rect frame.
     private static func applyRecordingRotation(
         to image: CIImage, visualCorrectionDegrees: Double
     ) -> CIImage {
         let extent = image.extent
+        let frameRect = CGRect(origin: .zero, size: extent.size)
+        let normalized = image.transformed(by: CGAffineTransform(
+            translationX: -extent.origin.x, y: -extent.origin.y
+        ))
         let radians = -CGFloat(visualCorrectionDegrees) * .pi / 180
         let aspect = max(extent.width / extent.height, extent.height / extent.width)
         let cornerScale = cos(abs(radians)) + aspect * sin(abs(radians))
-        let transform = CGAffineTransform(translationX: -extent.midX, y: -extent.midY)
+        let transform = CGAffineTransform(
+            translationX: -frameRect.midX, y: -frameRect.midY
+        )
             .concatenating(CGAffineTransform(rotationAngle: radians))
             .concatenating(CGAffineTransform(scaleX: cornerScale, y: cornerScale))
-            .concatenating(CGAffineTransform(translationX: extent.midX, y: extent.midY))
-        return image.transformed(by: transform).cropped(to: extent)
+            .concatenating(CGAffineTransform(
+                translationX: frameRect.midX, y: frameRect.midY
+            ))
+        return normalized.transformed(by: transform).cropped(to: frameRect)
     }
 
     nonisolated func captureOutput(

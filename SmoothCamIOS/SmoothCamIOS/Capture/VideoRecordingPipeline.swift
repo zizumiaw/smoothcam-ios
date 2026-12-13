@@ -364,7 +364,19 @@ final class VideoRecordingPipeline: NSObject {
             noteDrop()
             return
         }
-        ciContext.render(fitted, to: buffer)
+        // PERBAIKAN 13 Des 2026 (sudut hitam Horizon Lock): render
+        // dengan bounds eksplisit rect writer origin-nol. Varian
+        // render(_:to:) tanpa bounds menyerahkan region render ke
+        // extent gambar — bila extent itu bounding box rotasi /
+        // berorigin bukan nol, frame ter-fit mengecil dan sudutnya
+        // hitam. Bounds eksplisit membuat region render selalu persis
+        // rect frame writer.
+        ciContext.render(
+            fitted,
+            to: buffer,
+            bounds: CGRect(origin: .zero, size: videoSize),
+            colorSpace: CGColorSpaceCreateDeviceRGB()
+        )
         if adaptor.append(buffer, withPresentationTime: timestamp) {
             stats.framesAppended += 1
             appendedFrameIndex += 1
@@ -429,11 +441,22 @@ final class VideoRecordingPipeline: NSObject {
     }
 
     /// Fit frame ke ukuran writer (scale-to-fill + center-crop). Bila
-    /// ukuran sudah sama, kembalikan apa adanya (nol biaya).
+    /// ukuran sudah sama DAN origin nol, kembalikan apa adanya (nol
+    /// biaya).
+    ///
+    /// PERBAIKAN 13 Des 2026 (sudut hitam Horizon Lock): guard lama
+    /// hanya membandingkan ukuran — frame seukuran writer tetapi
+    /// berorigin bukan nol (hasil `oriented`/rotasi) lolos apa adanya
+    /// dan region render-nya bergeser/mengecil. Sekarang origin bukan
+    /// nol dinormalisasi ke origin-nol, dan jalur fit umum di bawah
+    /// juga selalu menghasilkan extent rect writer origin-nol.
     private func fitToVideoSize(_ image: CIImage) -> CIImage {
         let extent = image.extent
-        guard extent.width != videoSize.width || extent.height != videoSize.height else {
-            return image
+        if extent.width == videoSize.width, extent.height == videoSize.height {
+            guard extent.origin != .zero else { return image }
+            return image.transformed(by: CGAffineTransform(
+                translationX: -extent.origin.x, y: -extent.origin.y
+            )).cropped(to: CGRect(origin: .zero, size: videoSize))
         }
         let scale = max(
             videoSize.width / extent.width, videoSize.height / extent.height

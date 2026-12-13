@@ -88,6 +88,10 @@ final class BokehEngine: NSObject, ObservableObject {
     private var resetRequested = true
     private let resetLock = NSLock()
     private var initialLongSide = 960
+    /// Mask frame sebelumnya (sudah dihaluskan temporal) untuk meredam
+    /// flicker tepi. Hanya disentuh dari antrean pemrosesan.
+    /// PERBAIKAN 13 Des 2026 (rapikan tepi blur).
+    private var previousMaskBuffer: CVPixelBuffer?
 
     // MARK: - Aperture → blur
 
@@ -123,6 +127,10 @@ final class BokehEngine: NSObject, ObservableObject {
             belowTargetSince = nil
             aboveRecoverSince = nil
             lastPublishedFPS = nil
+            // PERBAIKAN 13 Des 2026 (rapikan tepi blur): masuk mode /
+            // ganti mesin = adegan baru, riwayat mask dibuang supaya
+            // tidak ada ghost dari frame sesi sebelumnya.
+            previousMaskBuffer = nil
             publish(longSide: currentLongSide, degraded: false, fps: nil)
         }
 
@@ -140,6 +148,16 @@ final class BokehEngine: NSObject, ObservableObject {
         guard let smallBuffer = renderToPixelBuffer(small) else {
             publishError("Gagal menyiapkan frame untuk segmentasi.")
             return nil
+        }
+
+        // PERBAIKAN 13 Des 2026 (rapikan tepi blur): bukaan nyaris f/16
+        // = radius blur < 1 px, tidak terlihat — lewati segmentasi +
+        // komposit sama sekali (hemat FPS), face tracking tetap jalan.
+        let radius = Self.blurRadius(forAperture: apertureF)
+        if radius < 0.75 {
+            maybeDetectFaces(in: smallBuffer, enabled: faceTrackingEnabled)
+            publishError(nil)
+            return source
         }
 
         // 2. Person segmentation (Vision). Gambar sudah terorientasi,
@@ -163,41 +181,31 @@ final class BokehEngine: NSObject, ObservableObject {
         }
 
         // 3. Komposit: latar blur + subjek tajam via mask orang.
-        // PERBAIKAN 10 Des 2026 (layar hitam mode Cinematic): JANGAN
-        // biarkan gambar hasil blur punya extent TAK BERHINGGA.
-        // `clampedToExtent()` membuat extent tak berhingga; bila gambar
-        // itu masuk sebagai background CIBlendWithMask, output blend ikut
-        // tak berhingga — lalu ProcessedPreviewView menghitung skala dari
-        // extent tak berhingga (skala 0, lebar NaN) dan tidak ada satu
-        // piksel pun yang tergambar: preview hitam total sejak frame
-        // pertama. Jadi blur selalu di-crop kembali ke extent sumber,
-        // dan hasil blend pun di-crop ke extent sumber.
-        // Blur jalan di setengah resolusi (sigma ikut diskala) supaya
-        // iPhone 12 tidak kewalahan blur 4K penuh tiap frame — latar
-        // yang di-blur tidak butuh ketajaman penuh.
+        // PERBAIKAN 13 Des 2026 (rapikan tepi blur — keluhan xel
+        // "blurnya kurang sempurna"): cara lama mem-blur gambar utuh
+        // termasuk subjek, jadi warna subjek bocor jadi halo di tepi;
+        // mask mentah di-upscale tanpa feather, jadi transisi berupa
+        // pita potongan keras; dan mask flicker antar-frame. Sekarang:
+        // mask dihaluskan temporal dulu, lalu compositeBokeh menghitung
+        // latar dengan normalized convolution (subjek di-nol-kan
+        // sebelum blur) + feather mask. Disiplin extent 10 Des 2026
+        // (crop semua blur, jangan extent tak berhingga) dijaga di
+        // dalam compositeBokeh. Blur tetap di setengah resolusi supaya
+        // iPhone 12 tidak kewalahan — latar blur tidak butuh tajam.
         let rawMask = CIImage(cvPixelBuffer: observation.pixelBuffer)
-        let mask = rawMask.transformed(by: CGAffineTransform(
-            scaleX: source.extent.width / rawMask.extent.width,
-            y: source.extent.height / rawMask.extent.height
-        ))
-        let radius = Self.blurRadius(forAperture: apertureF)
-        let blurScale: CGFloat = 0.5
-        let blurredSmall = source
-            .transformed(by: CGAffineTransform(scaleX: blurScale, y: blurScale))
-            .clampedToExtent()
-            .applyingGaussianBlur(sigma: Double(radius) * blurScale)
-        let blurred = blurredSmall
-            .transformed(by: CGAffineTransform(scaleX: 1 / blurScale, y: 1 / blurScale))
-            .cropped(to: source.extent)
-        let blended = Self.blendForeground(source, background: blurred, mask: mask)
-            .cropped(to: source.extent)
+        let mask = temporallySmoothedMask(rawMask)
+        let blended = Self.compositeBokeh(
+            source: source,
+            mask: mask,
+            radius: radius,
+            blurScale: 0.5,
+            featherSigma: Self.featherSigma(
+                forRadius: radius, longSide: currentLongSide
+            )
+        )
 
         // 4. Face tracking (di-throttle: maks 1x per 250 ms, antrean sama).
-        if faceTrackingEnabled,
-           Date().timeIntervalSince(lastFaceDetection) > 0.25 {
-            lastFaceDetection = Date()
-            detectFaces(in: smallBuffer)
-        }
+        maybeDetectFaces(in: smallBuffer, enabled: faceTrackingEnabled)
         publishError(nil)
         return blended
     }
@@ -205,6 +213,10 @@ final class BokehEngine: NSObject, ObservableObject {
     /// Bokeh untuk foto (still image) — dipakai mode Portrait & Cinematic
     /// saat menyimpan jepretan. Sinkron; panggil dari background task.
     nonisolated func applyToStill(image: CIImage, apertureF: Double) -> CIImage {
+        let radius = Self.blurRadius(forAperture: apertureF)
+        // PERBAIKAN 13 Des 2026 (rapikan tepi blur): f/16 ≈ tanpa blur,
+        // tidak usah segmentasi.
+        guard radius >= 0.75 else { return image }
         let request = VNGeneratePersonSegmentationRequest()
         request.qualityLevel = .balanced
         let handler = VNImageRequestHandler(ciImage: image, options: [:])
@@ -217,21 +229,18 @@ final class BokehEngine: NSObject, ObservableObject {
             return image
         }
         let rawMask = CIImage(cvPixelBuffer: observation.pixelBuffer)
-        let mask = rawMask.transformed(by: CGAffineTransform(
-            scaleX: image.extent.width / rawMask.extent.width,
-            y: image.extent.height / rawMask.extent.height
-        ))
-        let radius = Self.blurRadius(forAperture: apertureF)
-        // PERBAIKAN 10 Des 2026 (layar hitam mode Cinematic): crop hasil
-        // blur + hasil blend ke extent gambar asli — `clampedToExtent()`
-        // membuat extent tak berhingga dan CIBlendWithMask mewarisinya,
-        // sehingga preview MTKView menghitung transform NaN dan hitam.
-        // Lihat catatan yang sama di process() di atas.
-        let blurred = image.clampedToExtent()
-            .applyingGaussianBlur(sigma: Double(radius))
-            .cropped(to: image.extent)
-        return Self.blendForeground(image, background: blurred, mask: mask)
-            .cropped(to: image.extent)
+        // PERBAIKAN 13 Des 2026 (rapikan tepi blur): komposit tepi rapi
+        // yang sama dengan video (normalized convolution + feather,
+        // disiplin crop extent 10 Des 2026 di dalam compositeBokeh),
+        // tapi blurScale 1 — foto sekali jalan, kualitas penuh. Tanpa
+        // smoothing temporal: satu gambar, tidak ada frame sebelumnya.
+        return Self.compositeBokeh(
+            source: image,
+            mask: rawMask,
+            radius: radius,
+            blurScale: 1,
+            featherSigma: Self.featherSigma(forRadius: radius, longSide: 960)
+        )
     }
 
     /// Minta reset pengukuran (dipanggil saat masuk mode Cinematic /
@@ -277,6 +286,43 @@ final class BokehEngine: NSObject, ObservableObject {
 
     // MARK: - Face tracking
 
+    /// Deteksi wajah ter-throttle (maks 1x per 250 ms) bila diaktifkan.
+    /// Dipakai jalur normal dan jalur f/16 tanpa bokeh.
+    private func maybeDetectFaces(in pixelBuffer: CVPixelBuffer, enabled: Bool) {
+        guard enabled,
+              Date().timeIntervalSince(lastFaceDetection) > 0.25 else { return }
+        lastFaceDetection = Date()
+        detectFaces(in: pixelBuffer)
+    }
+
+    /// Haluskan mask antar-frame: 70% frame ini + 30% hasil frame
+    /// sebelumnya. Meredam shimmer/flicker tepi (rambut, bahu) tanpa
+    /// ghosting berarti saat subjek bergerak. Hasil dirender ke pixel
+    /// buffer supaya rantai CIImage tidak menumpuk antar-frame; beda
+    /// ukuran mask (ganti tier/orientasi) = riwayat dibuang.
+    /// PERBAIKAN 13 Des 2026 (rapikan tepi blur).
+    private func temporallySmoothedMask(_ rawMask: CIImage) -> CIImage {
+        var smoothed = rawMask
+        if let previousMaskBuffer {
+            let previous = CIImage(cvPixelBuffer: previousMaskBuffer)
+            if previous.extent.size == rawMask.extent.size,
+               let dissolve = CIFilter(name: "CIDissolveTransition") {
+                dissolve.setValue(previous, forKey: kCIInputImageKey)
+                dissolve.setValue(rawMask, forKey: "inputTargetImage")
+                dissolve.setValue(NSNumber(value: 0.7), forKey: "inputTime")
+                if let output = dissolve.outputImage {
+                    smoothed = output.cropped(to: rawMask.extent)
+                }
+            }
+        }
+        if let buffer = renderToPixelBuffer(smoothed) {
+            previousMaskBuffer = buffer
+            return CIImage(cvPixelBuffer: buffer)
+        }
+        previousMaskBuffer = nil
+        return rawMask
+    }
+
     private func detectFaces(in pixelBuffer: CVPixelBuffer) {
         let request = VNDetectFaceRectanglesRequest()
         let handler = VNImageRequestHandler(
@@ -311,6 +357,126 @@ final class BokehEngine: NSObject, ObservableObject {
     }
 
     // MARK: - Komposit
+
+    /// Komposit bokeh dengan tepi rapi. PERBAIKAN 13 Des 2026
+    /// (rapikan tepi blur — keluhan xel "blurnya kurang sempurna"):
+    ///
+    /// Cara lama mem-blur gambar utuh (termasuk subjek) untuk latar,
+    /// jadi warna subjek bocor menyebar ke latar di sekitar tepi =
+    /// halo/fringe terang mengelilingi subjek. Di sini latar dihitung
+    /// dengan normalized convolution: subjek di-nol-kan dulu sebelum
+    /// blur (source × (1−mask)), lalu hasilnya dibagi blur (1−mask)
+    /// untuk renormalisasi — warna latar di dekat tepi diekstrapolasi
+    /// dari latar asli, bukan dari subjek. CIDivideBlendMode =
+    /// background ÷ input, jadi background=numerator, input=denominator.
+    ///
+    /// Mask juga di-feather (gaussian kecil) supaya transisi tajam→blur
+    /// tidak berupa pita potongan keras, apalagi saat mask tier rendah
+    /// di-upscale 3–5x. Semua kerja berat di resolusi blurScale
+    /// (video 0,5x; foto 1x) — latar blur tidak butuh resolusi penuh.
+    ///
+    /// Disiplin extent 10 Des 2026 tetap dijaga: setiap blur di-crop
+    /// kembali, hasil akhir di-crop ke extent sumber — tidak ada
+    /// extent tak berhingga yang sampai ke preview (layar hitam).
+    nonisolated static func compositeBokeh(
+        source: CIImage,
+        mask: CIImage,
+        radius: CGFloat,
+        blurScale: CGFloat,
+        featherSigma: CGFloat
+    ) -> CIImage {
+        let sourceWork = source.transformed(
+            by: CGAffineTransform(scaleX: blurScale, y: blurScale)
+        )
+        let workExtent = sourceWork.extent
+        // Mask ke resolusi kerja + feather.
+        let maskWork = mask
+            .transformed(by: CGAffineTransform(
+                scaleX: workExtent.width / mask.extent.width,
+                y: workExtent.height / mask.extent.height
+            ))
+            .clampedToExtent()
+            .applyingGaussianBlur(sigma: Double(featherSigma * blurScale))
+            .cropped(to: workExtent)
+        let upscale = CGAffineTransform(
+            scaleX: 1 / blurScale, y: 1 / blurScale
+        )
+        let featherMask = maskWork.transformed(by: upscale)
+            .cropped(to: source.extent)
+        let sigma = Double(radius * blurScale)
+
+        guard let invert = CIFilter(name: "CIColorInvert"),
+              let multiply = CIFilter(name: "CIMultiplyCompositing"),
+              let clamp = CIFilter(name: "CIColorClamp"),
+              let divide = CIFilter(name: "CIDivideBlendMode") else {
+            // Fallback cara lama bila filter tidak tersedia (tidak
+            // terjadi di iOS 17) — latar blur biasa + mask feather.
+            let background = sourceWork.clampedToExtent()
+                .applyingGaussianBlur(sigma: sigma)
+                .cropped(to: workExtent)
+                .transformed(by: upscale)
+                .cropped(to: source.extent)
+            return blendForeground(
+                source, background: background, mask: featherMask
+            ).cropped(to: source.extent)
+        }
+
+        invert.setValue(maskWork, forKey: kCIInputImageKey)
+        guard let invMask = invert.outputImage?.cropped(to: workExtent) else {
+            return source
+        }
+        multiply.setValue(sourceWork, forKey: kCIInputImageKey)
+        multiply.setValue(invMask, forKey: "inputBackgroundImage")
+        guard let weighted = multiply.outputImage?.cropped(to: workExtent) else {
+            return source
+        }
+        let numerator = weighted.clampedToExtent()
+            .applyingGaussianBlur(sigma: sigma)
+            .cropped(to: workExtent)
+        // Denominator di-clamp dari bawah: jauh di dalam subjek nilainya
+        // →0 dan pembagian meledak; area itu tertutup mask=1 di blend
+        // akhir, clamp hanya mencegah noise/NaN bocor ke zona transisi.
+        clamp.setValue(
+            invMask.clampedToExtent()
+                .applyingGaussianBlur(sigma: sigma)
+                .cropped(to: workExtent),
+            forKey: kCIInputImageKey
+        )
+        clamp.setValue(
+            CIVector(x: 0.08, y: 0.08, z: 0.08, w: 0),
+            forKey: "inputMinComponents"
+        )
+        clamp.setValue(
+            CIVector(x: 1, y: 1, z: 1, w: 1),
+            forKey: "inputMaxComponents"
+        )
+        guard let denominator = clamp.outputImage?.cropped(to: workExtent) else {
+            return source
+        }
+        divide.setValue(denominator, forKey: kCIInputImageKey)
+        divide.setValue(numerator, forKey: "inputBackgroundImage")
+        guard let backgroundWork = divide.outputImage?.cropped(to: workExtent) else {
+            return source
+        }
+        let background = backgroundWork.transformed(by: upscale)
+            .cropped(to: source.extent)
+        return blendForeground(
+            source, background: background, mask: featherMask
+        ).cropped(to: source.extent)
+    }
+
+    /// Lebar feather mask (sigma, px resolusi penuh): mengikuti radius
+    /// blur (bukaan besar = transisi lebih lebar, seperti DOF asli),
+    /// dibatasi 1–3 px, dan sedikit dilebarkan di tier segmentasi
+    /// rendah supaya upscale mask 3–5x tidak terlihat kotak-kotak.
+    /// PERBAIKAN 13 Des 2026 (rapikan tepi blur).
+    nonisolated static func featherSigma(
+        forRadius radius: CGFloat, longSide: Int
+    ) -> CGFloat {
+        let base = min(max(radius * 0.1, 1.0), 3.0)
+        let tierFactor = min(1.5, 960 / CGFloat(max(longSide, 1)))
+        return base * tierFactor
+    }
 
     /// CIBlendWithMask: mask putih = foreground (subjek) tajam,
     /// mask hitam = background blur.
