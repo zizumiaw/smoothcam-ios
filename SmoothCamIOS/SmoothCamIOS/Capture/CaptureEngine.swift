@@ -1162,8 +1162,10 @@ final class CaptureEngine: NSObject, ObservableObject {
     /// tidak disentuh lagi di sini — orientasi diskritnya tetap
     /// portrait dari configureSession.
     private func applyHorizonRotation(_ degrees: Double) {
-        processor.recordingRotationDegrees =
-            stabilization.mode == .hardware ? 0 : degrees
+        // Sudut tampil terhaluskan dari StabilizationEngine dipakai
+        // apa adanya di semua mode: target Hardware memang 0, jadi
+        // koreksi meluruh halus ke 0 saat ganti mode, bukan snap.
+        processor.recordingRotationDegrees = degrees
     }
 
     // MARK: - Face tracking lintas ganti lensa (M3)
@@ -1498,10 +1500,6 @@ final class CaptureEngine: NSObject, ObservableObject {
         // Slo-Mo pipeline: tanpa audio (timestamp sintetis 8×; audio
         // real-time tidak bisa diregang tanpa pitch-shift).
         let includeAudio = !isSlowMotion
-        recordingPipeline.onDegradeToNoDenoise = { [weak self] in
-            self?.processor.recordingDenoiseEnabled = false
-            self?.lastPipelineNote = "Denoise dilewati sementara (frame drop)."
-        }
         recordingPipeline.onWriterFailed = { [weak self] reason in
             self?.toastMessage = "Pipeline video gagal: \(reason)"
         }
@@ -1518,15 +1516,13 @@ final class CaptureEngine: NSObject, ObservableObject {
             )
         }
         // Frame olahan → pipeline.
-        processor.recordingDenoiseEnabled = true
         processor.recordingFrameHandler = { [weak self] image, pts in
             self?.recordingPipeline.appendProcessedFrame(image, at: pts)
         }
         // Rotasi stabilisasi saat ini langsung berlaku untuk frame
-        // rekaman (0 di Hardware — jangan warisi sudut lama).
-        processor.recordingRotationDegrees = stabilization.mode == .hardware
-            ? 0
-            : stabilization.horizonRotationDegrees
+        // rekaman (sudut tampil terhaluskan; target Hardware 0).
+        processor.recordingRotationDegrees =
+            stabilization.horizonRotationDegrees
         pipelineRecording = true
         lastRecordingUsedPipeline = true
         lastPipelineStats = nil

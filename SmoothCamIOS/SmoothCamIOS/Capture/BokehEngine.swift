@@ -9,11 +9,14 @@
 //
 // KEJUJURAN PENGUKURAN (arsitektur "The parts that bite" #1): TIDAK ada
 // klaim "real-time 4K/60" di sini. Engine ini MENGUKUR fps pemrosesan
-// nyata (rolling average) dan MENURUNKAN resolusi segmentasi secara
-// adaptif bila fps di bawah target — angka fps + resolusi aktif dipublikasi
-// ke UI (panel Cinematic) supaya bisa dibaca di perangkat, bukan ditebak.
-// Segmentasi TIDAK pernah jalan di 4K penuh: input di-downscale dulu,
-// matte di-upscale kembali (mitigasi arsitektur).
+// nyata (rolling average) dan mempublikasikannya ke UI (panel
+// Cinematic) supaya bisa dibaca di perangkat, bukan ditebak.
+// PERBAIKAN 13 Des 2026 (instruksi xel "jangan turunkan kualitas"):
+// resolusi segmentasi TIDAK lagi diturunkan adaptif saat fps rendah —
+// input tetap 720 (sisi panjang) dengan qualityLevel .balanced, format
+// Cinematic tetap 1080p/30; fps terukur yang menyesuaikan dan tetap
+// ditampilkan apa adanya. Segmentasi tidak jalan di 4K penuh: input
+// di-downscale dulu, matte di-upscale kembali (mitigasi arsitektur).
 //
 // CONCURRENCY: kelas ini BUKAN @MainActor — process() jalan di antrean
 // serial VideoFrameProcessor (satu-satunya pemanggil), jadi state internal
@@ -41,10 +44,9 @@ final class BokehEngine: NSObject, ObservableObject {
     /// FPS pemrosesan bokeh yang terukur. Nil = masih mengukur (panel
     /// menampilkan "mengukur…", bukan "0 fps" yang ambigu).
     @Published private(set) var measuredFPS: Double?
-    /// Sisi panjang input segmentasi aktif (px). Turun adaptif bila fps rendah.
-    @Published private(set) var segmentationLongSide: Int = 960
-    /// True bila resolusi sudah diturunkan dari awal karena fps rendah.
-    @Published private(set) var isDegraded: Bool = false
+    /// Sisi panjang input segmentasi (px) — TETAP 720, tidak diturunkan
+    /// otomatis (PERBAIKAN 13 Des 2026, instruksi xel).
+    @Published private(set) var segmentationLongSide: Int = 720
     /// Kotak wajah terdeteksi (koordinat ternormalisasi 0–1, origin kiri-atas
     /// setelah konversi dari koordinat Vision) — untuk overlay FocusTarget.
     @Published private(set) var faceRects: [CGRect] = []
@@ -84,27 +86,23 @@ final class BokehEngine: NSObject, ObservableObject {
     /// Cache diagnostik terakhir (gate publish — pola v7 yang sama).
     private var lastPublishedDiagnostics: String?
 
-    // MARK: - Tuning adaptif (angka awal — WAJIB divalidasi di perangkat)
+    // MARK: - Kualitas segmentasi tetap
 
-    /// Target fps pemrosesan bokeh. Di bawah ini → turun resolusi.
-    static let targetFPS: Double = 24
-    /// Di atas ini selama 5 detik → coba naik resolusi lagi.
-    static let recoverFPS: Double = 28
-    /// Sisi panjang segmentasi per tingkat (AI mulai 960 = 540×960 pada
-    /// potret 9:16, Lite mulai 720). Versi lama memakai lebar 720 =
-    /// 720×1280, jauh lebih berat dari label "720p"-nya.
-    static let resolutionSteps = [960, 720, 540, 360]
+    /// Sisi panjang input segmentasi yang SELALU dipakai (720 = 405×720
+    /// pada potret 9:16), untuk mesin AI maupun Lite, dengan
+    /// qualityLevel .balanced. PERBAIKAN 13 Des 2026 (instruksi xel
+    /// "jangan turunkan kualitas tetap gunakan 1080p 30fps"): tangga
+    /// adaptif lama (960→720→540→360, "turun otomatis" di panel)
+    /// dihapus — kualitas tidak diturunkan saat fps rendah / perangkat
+    /// panas; fps terukur yang menyesuaikan dan tetap dilaporkan jujur.
+    static let fixedSegmentationLongSide = 720
 
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     /// State internal — HANYA disentuh dari antrean pemrosesan (satu antrean).
     private var frameTimes: [Date] = []
-    private var currentLongSide = 960
     private var lastFaceDetection = Date.distantPast
-    private var belowTargetSince: Date?
-    private var aboveRecoverSince: Date?
     private var resetRequested = true
     private let resetLock = NSLock()
-    private var initialLongSide = 960
     /// Buffer mask MENTAH frame sebelumnya untuk smoothing temporal
     /// 70/30 di graf CIImage. Hanya disentuh dari antrean pemrosesan.
     /// PERBAIKAN 13 Des 2026 (blur terasa sama): versi v10 me-render
@@ -139,21 +137,17 @@ final class BokehEngine: NSObject, ObservableObject {
         faceTrackingEnabled: Bool
     ) -> CIImage? {
         let start = Date()
-        defer { recordFrameTime(start, engine: engine) }
+        defer { recordFrameTime(start) }
 
         if consumeResetRequest() {
-            initialLongSide = engine == .ai ? 960 : 720
-            currentLongSide = initialLongSide
             frameTimes.removeAll()
-            belowTargetSince = nil
-            aboveRecoverSince = nil
             lastPublishedFPS = nil
             // PERBAIKAN 13 Des 2026 (rapikan tepi blur): masuk mode /
             // ganti mesin = adegan baru, riwayat mask dibuang supaya
             // tidak ada ghost dari frame sesi sebelumnya.
             previousRawMaskBuffer = nil
             lastPublishedDiagnostics = nil
-            publish(longSide: currentLongSide, degraded: false, fps: nil)
+            publishResetMeasurement()
         }
 
         // Orientasi dulu: segmentasi jalan pada gambar yang SUDAH
@@ -161,9 +155,11 @@ final class BokehEngine: NSObject, ObservableObject {
         // hasil — bukan pada buffer mentah landscape.
         let source = CIImage(cvPixelBuffer: pixelBuffer).oriented(orientation)
 
-        // 1. Downscale input ke resolusi segmentasi aktif (sisi panjang).
+        // 1. Downscale input ke resolusi segmentasi tetap (sisi panjang
+        //    720 — tidak diturunkan otomatis, lihat
+        //    fixedSegmentationLongSide).
         let sourceLongSide = max(source.extent.width, source.extent.height)
-        let scale = CGFloat(currentLongSide) / sourceLongSide
+        let scale = CGFloat(Self.fixedSegmentationLongSide) / sourceLongSide
         let small = source.transformed(
             by: CGAffineTransform(scaleX: scale, y: scale)
         )
@@ -188,22 +184,19 @@ final class BokehEngine: NSObject, ObservableObject {
 
         // 2. Person segmentation (Vision). Gambar sudah terorientasi,
         //    jadi handler memakai orientasi .up.
-        // PERBAIKAN 13 Des 2026 (blur terasa sama di v10): versi lama
-        // memakai .fast untuk SEMUA frame Lite dan untuk AI begitu tier
-        // turun ke 720. Mask .fast jauh lebih kecil dari inputnya
-        // (±256 px sisi panjang menurut laporan umum), jadi di frame
-        // 1080×1920 satu piksel mask ≈ 7,5 px — feather 1–3,8 px dan
-        // anti-halo v10 bekerja DI BAWAH satu piksel mask, tidak
-        // mungkin terlihat, walau FPS penuh 30 dan panel menulis
-        // "segmentasi 720p". Sekarang .balanced adalah bawaan di tier
-        // ≥540 untuk kedua mesin (mask mengikuti ukuran input, jauh
-        // lebih rapat); .fast hanya anak tangga terakhir (360) bila
-        // adaptasi FPS benar-benar memaksa turun. Biaya .balanced
-        // dibayar dari penghematan komposit di bawah (latar seperempat
-        // resolusi, tanpa render mask sinkron).
-        let useBalanced = currentLongSide >= 540
+        // PERBAIKAN 13 Des 2026 (blur terasa sama di v10): mask .fast
+        // jauh lebih kecil dari inputnya (±256 px sisi panjang menurut
+        // laporan umum), jadi di frame 1080×1920 satu piksel mask
+        // ≈ 7,5 px — feather dan anti-halo bekerja DI BAWAH satu piksel
+        // mask, tidak mungkin terlihat. Karena itu .balanced dipakai
+        // untuk kedua mesin (mask mengikuti ukuran input 720, jauh
+        // lebih rapat), dan sejak instruksi xel "jangan turunkan
+        // kualitas" tidak ada lagi jalur turun ke .fast / tier 360:
+        // kualitas tetap, fps terukur yang menyesuaikan. Biaya
+        // .balanced dibayar dari penghematan komposit di bawah (latar
+        // seperempat resolusi, tanpa render mask sinkron).
         let request = VNGeneratePersonSegmentationRequest()
-        request.qualityLevel = useBalanced ? .balanced : .fast
+        request.qualityLevel = .balanced
         let handler = VNImageRequestHandler(
             cvPixelBuffer: smallBuffer,
             orientation: .up,
@@ -249,7 +242,7 @@ final class BokehEngine: NSObject, ObservableObject {
                 CVPixelBufferGetWidth(observation.pixelBuffer),
                 CVPixelBufferGetHeight(observation.pixelBuffer)
             ),
-            quality: useBalanced ? "balanced" : "fast",
+            quality: "balanced",
             path: composite.path.rawValue,
             engine: engine
         )
@@ -653,72 +646,26 @@ final class BokehEngine: NSObject, ObservableObject {
         return filter.outputImage ?? foreground
     }
 
-    // MARK: - FPS adaptif
+    // MARK: - Pengukuran FPS (tanpa degradasi kualitas)
 
-    private func recordFrameTime(_ start: Date, engine: EngineTier) {
+    /// Ukur fps pemrosesan nyata dan publikasikan apa adanya.
+    /// PERBAIKAN 13 Des 2026 (instruksi xel "jangan turunkan
+    /// kualitas"): fungsi ini TIDAK lagi menurunkan tier segmentasi
+    /// saat fps di bawah target — segmentasi tetap input 720
+    /// .balanced dan format Cinematic tetap 1080p/30; angka fps
+    /// terukur yang menyesuaikan. Gate anti-deadlock lama tetap
+    /// dijaga: FPS dihitung dari minimal 2 frame (versi sebelum
+    /// 13 Des menuntut 10 frame/2 dtk sehingga panel selamanya
+    /// "0 fps" di bawah ±4,5 fps).
+    private func recordFrameTime(_ start: Date) {
         let now = Date()
         frameTimes.append(now)
         frameTimes.removeAll { now.timeIntervalSince($0) > 3 }
-        // PERBAIKAN 13 Des 2026 (panel selamanya "0 fps"): versi lama
-        // menuntut 10 frame selesai dalam 2 detik sebelum FPS/adaptasi
-        // dievaluasi — di bawah ±4,5 fps keduanya mati total dan
-        // resolusi tidak pernah turun. Sekarang FPS dihitung dari
-        // minimal 2 frame dan adaptasi berbasis waktu berlalu.
         guard frameTimes.count >= 2,
               let first = frameTimes.first else { return }
         let span = now.timeIntervalSince(first)
         guard span > 0 else { return }
-        let fps = Double(frameTimes.count - 1) / span
-
-        let steps = Self.resolutionSteps
-        guard let index = steps.firstIndex(of: currentLongSide) else { return }
-
-        if fps < Self.targetFPS {
-            aboveRecoverSince = nil
-            if belowTargetSince == nil { belowTargetSince = now }
-            // PERBAIKAN 13 Des 2026 (blur terasa sama): anak tangga
-            // 540→360 menyeberangi jurang kualitas .balanced→.fast
-            // (mask menyusut dari ±540 ke ±256 px — beda tepi paling
-            // besar di seluruh tangga), jadi penurunan itu ditahan
-            // lebih lama (4 dtk di bawah target) daripada penurunan
-            // biasa (1,5 dtk): kualitas tepi diprioritaskan di atas
-            // resolusi input, FPS sesaat di bawah 24 diterima.
-            let dwell: TimeInterval = currentLongSide == 540 ? 4.0 : 1.5
-            if let since = belowTargetSince,
-               now.timeIntervalSince(since) > dwell,
-               index + 1 < steps.count {
-                currentLongSide = steps[index + 1]
-                belowTargetSince = nil
-                publish(
-                    longSide: currentLongSide,
-                    degraded: currentLongSide != initialLongSide,
-                    fps: fps
-                )
-            } else {
-                publishFPS(fps)
-            }
-        } else {
-            belowTargetSince = nil
-            if fps > Self.recoverFPS, index > 0,
-               steps[index - 1] <= initialLongSide {
-                if aboveRecoverSince == nil { aboveRecoverSince = now }
-                if let since = aboveRecoverSince,
-                   now.timeIntervalSince(since) > 5 {
-                    currentLongSide = steps[index - 1]
-                    aboveRecoverSince = nil
-                    publish(
-                        longSide: currentLongSide,
-                        degraded: currentLongSide != initialLongSide,
-                        fps: fps
-                    )
-                } else {
-                    publishFPS(fps)
-                }
-            } else {
-                aboveRecoverSince = nil
-                publishFPS(fps)
-            }
-        }
+        publishFPS(Double(frameTimes.count - 1) / span)
     }
 
     private func consumeResetRequest() -> Bool {
@@ -731,13 +678,16 @@ final class BokehEngine: NSObject, ObservableObject {
 
     // MARK: - Publikasi ke MainActor
 
-    private func publish(longSide: Int, degraded: Bool, fps: Double?) {
-        lastPublishedFPS = fps
+    /// Reset tampilan pengukuran saat masuk mode / ganti mesin:
+    /// panel kembali "mengukur…" (bukan "0 fps") dan label segmentasi
+    /// tetap 720 (kualitas tidak diturunkan otomatis).
+    private func publishResetMeasurement() {
+        lastPublishedFPS = nil
+        let longSide = Self.fixedSegmentationLongSide
         let box = WeakBokeh(engine: self)
         Task { @MainActor in
             box.engine?.segmentationLongSide = longSide
-            box.engine?.isDegraded = degraded
-            box.engine?.measuredFPS = fps
+            box.engine?.measuredFPS = nil
         }
     }
 

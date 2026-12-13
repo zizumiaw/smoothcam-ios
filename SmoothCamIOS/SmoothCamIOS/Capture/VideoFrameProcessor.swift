@@ -74,11 +74,6 @@ final class VideoFrameProcessor: NSObject, ObservableObject, AVCaptureVideoDataO
     /// CaptureEngine dari StabilizationEngine (0 di mode Hardware).
     var recordingRotationDegrees: Double = 0
 
-    /// Denoise untuk frame rekaman (M3): true = pakai
-    /// cinematic.denoise; false = dilewati — disetel false oleh
-    /// CaptureEngine saat pipeline degradasi ke level noDenoise.
-    var recordingDenoiseEnabled: Bool = true
-
     // MARK: - Output (dibaca UI)
 
     /// Histogram terbaru (untuk HistogramView).
@@ -360,14 +355,12 @@ final class VideoFrameProcessor: NSObject, ObservableObject, AVCaptureVideoDataO
         // 5b. Denoise eksplisit (M3 — kriteria v5.1 "Fixed Over Denoise"):
         // setelah bokeh/filter, sebelum MGC supaya noise tidak ikut
         // digeser strip-nya. Nilai konservatif (lihat DenoiseSettings).
-        // Saat merekam via pipeline, flag recordingDenoiseEnabled boleh
-        // mematikan langkah ini (degradasi level 1 pipeline); di luar
-        // rekaman, flag itu tidak berpengaruh.
         // Preview Cinematic melewati denoise full-res (biaya besar,
-        // efek visual kecil); rekaman pipeline tetap memakainya.
+        // efek visual kecil); rekaman pipeline tetap memakainya —
+        // tidak ada lagi degradasi yang mematikannya di tengah rekaman
+        // (PERBAIKAN 13 Des 2026, kualitas tetap).
         let denoiseActive = cinematic.denoise.enabled
             && (mode != .cinematic || recordingFrameHandler != nil)
-            && (recordingFrameHandler == nil || recordingDenoiseEnabled)
         if denoiseActive {
             image = FilterPipeline.applyDenoise(to: image, settings: cinematic.denoise)
         }
@@ -470,8 +463,16 @@ final class VideoFrameProcessor: NSObject, ObservableObject, AVCaptureVideoDataO
             translationX: -extent.origin.x, y: -extent.origin.y
         ))
         let radians = -CGFloat(visualCorrectionDegrees) * .pi / 180
-        let aspect = max(extent.width / extent.height, extent.height / extent.width)
-        let cornerScale = cos(abs(radians)) + aspect * sin(abs(radians))
+        // Skala penutup eksak rect konten vs rect tujuan lewat rumus
+        // bersama (di sini keduanya rect frame 9:16, jadi nilainya
+        // sama seperti rumus lama cos + max(r,1/r)·sin — 1,96× pada
+        // 45° adalah minimum geometrisnya). Sudutnya sudut tampil
+        // terhaluskan, jadi skala berubah sehalus sudutnya.
+        let cornerScale = StabilizationEngine.coverScale(
+            contentSize: extent.size,
+            destinationSize: extent.size,
+            rotationDegrees: visualCorrectionDegrees
+        )
         let transform = CGAffineTransform(
             translationX: -frameRect.midX, y: -frameRect.midY
         )

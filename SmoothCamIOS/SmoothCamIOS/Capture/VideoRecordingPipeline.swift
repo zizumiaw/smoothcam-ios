@@ -20,16 +20,15 @@
 // dan bila writer gagal total, rekaman itu gagal dengan pesan jujur
 // (bukan file setengah jadi yang diam-diam disimpan).
 //
-// TARGET & FALLBACK ADAPTIF (target tetap 4K/60):
-//   - Level penuh: semua efek + denoise, frame rate penuh.
-//   - Bila >10% frame terbuang dalam jendela 60 frame → level 1: lewati
-//     denoise dulu (callback onDegradeToNoDenoise → processor).
-//   - Bila masih >10% terbuang → level 2: tulis setengah frame rate
-//     (tiap frame ke-2) dengan timestamp capture asli — durasi tetap
-//     benar, gerakan sedikit kurang halus, tapi rekaman tidak putus.
-//   - Angka fps pipeline nyata di iPhone BELUM diukur — level degradasi
-//     + statistik (framesReceived/Appended/Dropped) dicatat di
-//     CaptureSession/review supaya bisa dibaca, bukan ditebak.
+// KUALITAS TETAP (PERBAIKAN 13 Des 2026, instruksi xel "jangan
+// turunkan kualitas tetap gunakan 1080p 30fps"): degradasi adaptif
+// lama (lewati denoise → tulis setengah frame rate bila >10% frame
+// terbuang) DIHAPUS. Semua efek + denoise + frame rate penuh selalu
+// dicoba; frame yang benar-benar tidak sempat ditulis tetap dibuang
+// latest-wins dan DIHITUNG di statistik (framesReceived/Appended/
+// Dropped) supaya review jujur, tapi kualitas tidak diturunkan
+// diam-diam.
+//
 //
 // SLOW-MO: file 240 fps harus diputar lambat. Writer memakai timestamp
 // sintetis (frame ke-n → n/30 dtk) supaya file berdurasi 8× waktu rekam
@@ -56,7 +55,6 @@ struct VideoPipelineStats: Equatable {
     var framesReceived: Int = 0
     var framesAppended: Int = 0
     var framesDropped: Int = 0
-    var degradationLevel: VideoRecordingPipeline.DegradationLevel = .full
     /// Alasan fallback/gagal, bila ada (ditampilkan di UI, bukan disembunyi).
     var fallbackReason: String?
     // PERBAIKAN 13 Des 2026 (sudut hitam Horizon Lock, diagnostik):
@@ -87,21 +85,6 @@ private final class SendableBox<T>: @unchecked Sendable {
 // append dipanggil dari antrean pemrosesan; semua interaksi writer
 // diserialkan di antrean pipeline sendiri.
 final class VideoRecordingPipeline: NSObject {
-    /// Tingkat degradasi adaptif (lihat header).
-    enum DegradationLevel: String, Equatable {
-        /// Semua efek, frame rate penuh.
-        case full
-        /// Denoise dilewati (biaya per-frame yang paling aman dilepas).
-        case noDenoise
-        /// Tulis setengah frame rate (tiap frame ke-2).
-        case halfFrameRate
-    }
-
-    // MARK: - Callback ke CaptureEngine
-
-    /// Dipanggil saat degradasi mencapai level noDenoise — CaptureEngine
-    /// mematikan denoise di processor untuk frame berikutnya.
-    var onDegradeToNoDenoise: (() -> Void)?
     /// Dipanggil saat writer gagal total di tengah rekaman (file batal).
     var onWriterFailed: ((String) -> Void)?
 
@@ -141,11 +124,6 @@ final class VideoRecordingPipeline: NSObject {
     private var appendedFrameIndex = 0
     private var firstFrameTime: CMTime = .zero
 
-    // Jendela drop adaptif: 60 frame terakhir.
-    private var windowReceived = 0
-    private var windowDropped = 0
-    private static let degradationWindow = 60
-    private static let degradationDropThreshold = 6  // >10% terbuang
 
     // MARK: - Start / finish
 
@@ -166,8 +144,6 @@ final class VideoRecordingPipeline: NSObject {
         stats = VideoPipelineStats()
         writerSessionStarted = false
         appendedFrameIndex = 0
-        windowReceived = 0
-        windowDropped = 0
 
         let writer: AVAssetWriter
         do {
@@ -306,8 +282,6 @@ final class VideoRecordingPipeline: NSObject {
             if dropped > 0 {
                 self.stats.framesReceived += dropped
                 self.stats.framesDropped += dropped
-                self.windowReceived += dropped
-                self.windowDropped += dropped
             }
             self.appendFrameOnQueue(image, at: presentationTime)
         }
@@ -317,16 +291,13 @@ final class VideoRecordingPipeline: NSObject {
         guard let writer, let videoInput, let adaptor = pixelBufferAdaptor,
               isActive else {
             stats.framesDropped += 1
-            noteDrop()
             return
         }
         guard writer.status == .writing else {
             stats.framesDropped += 1
-            noteDrop()
             return
         }
         stats.framesReceived += 1
-        windowReceived += 1
 
         // PERBAIKAN 10 Des 2026 (layar hitam mode Cinematic): jangan
         // beri writer frame yang extent-nya tak berhingga/kosong
@@ -340,14 +311,6 @@ final class VideoRecordingPipeline: NSObject {
               extent.width.isFinite, extent.height.isFinite,
               extent.width > 0, extent.height > 0 else {
             stats.framesDropped += 1
-            noteDrop()
-            return
-        }
-
-        // Level halfFrameRate: tulis tiap frame ke-2 saja.
-        if stats.degradationLevel == .halfFrameRate, stats.framesReceived % 2 == 0 {
-            stats.framesDropped += 1
-            noteDrop()
             return
         }
 
@@ -367,14 +330,12 @@ final class VideoRecordingPipeline: NSObject {
 
         guard videoInput.isReadyForMoreMediaData else {
             stats.framesDropped += 1
-            noteDrop()
             return
         }
 
         let fitted = fitToVideoSize(image)
         guard let buffer = makePixelBuffer(for: fitted) else {
             stats.framesDropped += 1
-            noteDrop()
             return
         }
         // PERBAIKAN 13 Des 2026 (sudut hitam Horizon Lock): render
@@ -395,41 +356,8 @@ final class VideoRecordingPipeline: NSObject {
             appendedFrameIndex += 1
         } else {
             stats.framesDropped += 1
-            noteDrop()
             checkWriterFailed()
         }
-        maybeDegrade()
-    }
-
-    // MARK: - Degradasi adaptif
-
-    /// Jendela 60 frame: >10% terbuang → naik satu tingkat degradasi.
-    private func maybeDegrade() {
-        guard windowReceived >= Self.degradationWindow else { return }
-        let dropped = windowDropped
-        windowReceived = 0
-        windowDropped = 0
-        guard dropped > Self.degradationDropThreshold else { return }
-        switch stats.degradationLevel {
-        case .full:
-            stats.degradationLevel = .noDenoise
-            // Jangan tangkap self: self terisolasi ke antrean pipeline,
-            // mengirimnya ke main actor = data race (Swift 6). Callback-nya
-            // pun task-isolated — bungkus di kotak Sendable (pola SessionBox)
-            // supaya boleh dikirim ke DispatchQueue.main.
-            if let callback = onDegradeToNoDenoise {
-                let box = SendableBox(callback)
-                DispatchQueue.main.async { box.value() }
-            }
-        case .noDenoise:
-            stats.degradationLevel = .halfFrameRate
-        case .halfFrameRate:
-            break  // tingkat terakhir — tetap rekam, jangan putus
-        }
-    }
-
-    private func noteDrop() {
-        windowDropped += 1
     }
 
     private func checkWriterFailed() {
@@ -563,3 +491,4 @@ extension VideoRecordingPipeline: AVCaptureAudioDataOutputSampleBufferDelegate {
         }
     }
 }
+
