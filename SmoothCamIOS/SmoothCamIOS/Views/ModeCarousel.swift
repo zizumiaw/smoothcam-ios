@@ -67,7 +67,7 @@ struct ModeCarousel: View, Equatable {
     // PERBAIKAN 13 Des 2026: == hanya input nilai; closure onSelect
     // perilakunya stabil. @State centeredMode tetap menginvalidasi
     // carousel sendiri saat scroll (chip tengah berubah).
-    static func == (lhs: ModeCarousel, rhs: ModeCarousel) -> Bool {
+    nonisolated static func == (lhs: ModeCarousel, rhs: ModeCarousel) -> Bool {
         lhs.selected == rhs.selected
             && lhs.supportedModes == rhs.supportedModes
             && lhs.isRecording == rhs.isRecording
@@ -143,7 +143,7 @@ private struct ModeChip: View, Equatable {
     // chip yang dilewati; Equatable membuat hanya chip yang status
     // tengah/terpilihnya berubah yang dievaluasi ulang, bukan 8 chip.
     // Closure action perilakunya stabil per mode.
-    static func == (lhs: ModeChip, rhs: ModeChip) -> Bool {
+    nonisolated static func == (lhs: ModeChip, rhs: ModeChip) -> Bool {
         lhs.mode == rhs.mode
             && lhs.isSelected == rhs.isSelected
             && lhs.isCentered == rhs.isCentered
