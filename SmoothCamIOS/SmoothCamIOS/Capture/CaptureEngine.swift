@@ -734,6 +734,13 @@ final class CaptureEngine: NSObject, ObservableObject {
             processor.resetProcessingHealth()
         }
         configureSession(mode: newMode, lens: currentLens)
+        // PERBAIKAN 13 Des 2026 (bug laten dari diagnosis v7 "menu bawah
+        // tidak bisa ditekan"): bila konfigurasi awal error, sesi tak
+        // pernah jalan; ketuk chip mode membuat state .ready tapi preview
+        // tetap hitam karena tidak ada yang memanggil startSession.
+        // startSession ter-guard (state .ready + belum jalan), jadi aman
+        // dipanggil di sini — pola yang sama dengan retryConfiguration.
+        startSession()
     }
 
     /// Mode yang didukung perangkat (untuk carousel — Slo-Mo disembunyikan
@@ -1272,6 +1279,26 @@ extension CaptureEngine: AVCapturePhotoCaptureDelegate {
         let errorMessage = error?.localizedDescription
         Task { @MainActor [weak self] in
             self?.handleFinishedPhoto(data: data, errorMessage: errorMessage)
+        }
+    }
+
+    // PERBAIKAN 13 Des 2026 (bug laten dari diagnosis v7 "menu bawah
+    // tidak bisa ditekan"): captureInProgress sebelumnya hanya di-reset
+    // di handleFinishedPhoto (dari didFinishProcessingPhoto). Bila
+    // capture gagal sebelum tahap processing (mis. sesi tidak berjalan),
+    // delegate itu tidak pernah terpanggil dan shutter disabled
+    // permanen. didFinishCaptureFor adalah titik selesai resmi
+    // AVFoundation untuk tiap capture — reset di sini juga. Urutan aman:
+    // callback ini datang setelah didFinishProcessingPhoto, dan kedua
+    // hop MainActor berjalan FIFO, jadi reset tidak mendahului
+    // pemrosesan data foto.
+    nonisolated func photoOutput(
+        _ output: AVCapturePhotoOutput,
+        didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings,
+        error: Error?
+    ) {
+        Task { @MainActor [weak self] in
+            self?.captureInProgress = false
         }
     }
 
