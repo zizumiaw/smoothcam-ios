@@ -127,7 +127,7 @@ struct ZoomSlider: View, Equatable {
     // displayFactor) tetap menginvalidasi slider sendiri seperti biasa.
     // Call site CameraView WAJIB disesuaikan + diberi `.equatable()`
     // (kode persis dilaporkan ke koordinator).
-    static func == (lhs: ZoomSlider, rhs: ZoomSlider) -> Bool {
+    nonisolated static func == (lhs: ZoomSlider, rhs: ZoomSlider) -> Bool {
         lhs.factor == rhs.factor
             && lhs.range == rhs.range
             && lhs.hasUltrawide == rhs.hasUltrawide
