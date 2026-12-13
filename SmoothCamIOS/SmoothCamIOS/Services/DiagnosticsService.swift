@@ -112,7 +112,7 @@ final class DiagnosticsService: ObservableObject {
         setItem(
             .encoderLenses,
             detail: "\(caps.lensRows.count) lensa · \(caps.maxResolution) · "
-                + (caps.supports4K60 ? "4K/60 didukung" : "4K/60 tidak didukung"),
+                + (caps.supports4K60 ? "4K/60 kamera utama didukung" : "4K/60 kamera utama tidak didukung"),
             state: caps.lensRows.isEmpty ? .unsupported : .done
         )
         await pace()
@@ -162,6 +162,8 @@ final class DiagnosticsService: ObservableObject {
                 "maxResolution": caps.maxResolution,
                 "maxFPS": caps.maxFPS,
                 "supports4K60": caps.supports4K60,
+                "supports4K60MainCamera": caps.supports4K60,
+                "supports4K60VirtualCamera": caps.virtualSupports4K60,
                 "supportsSlowMotion": caps.supportsSlowMotion,
                 "hasOIS": caps.hasOIS,
             ])
@@ -233,7 +235,10 @@ final class DiagnosticsService: ObservableObject {
     private struct DeviceCaps {
         var maxResolution = "—"
         var maxFPS = 0
+        /// 4K/60 pada kamera utama FISIK belakang (yang dipakai mode Video).
         var supports4K60 = false
+        /// 4K/60 pada virtual device (sering plafonnya lebih rendah).
+        var virtualSupports4K60 = false
         var supportsSlowMotion = false
         var hasOIS = false
         var lensRows: [LensRow] = []
@@ -274,23 +279,37 @@ final class DiagnosticsService: ObservableObject {
                 let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
                 return dims.width >= 3840 && dims.height >= 2160
             }
-            caps.lensRows.append(LensRow(
-                type: type, minZoom: minZoom, maxZoom: maxZoom,
-                supports4K: supports4K, deviceTypeRaw: device.deviceType.rawValue
-            ))
+            let isVirtual = device.deviceType == .builtInTripleCamera
+                || device.deviceType == .builtInDualCamera
+                || device.deviceType == .builtInDualWideCamera
+            // Baris lensa hanya device fisik — virtual terklasifikasi
+            // wide dan membuat baris wide ganda.
+            if !isVirtual {
+                caps.lensRows.append(LensRow(
+                    type: type, minZoom: minZoom, maxZoom: maxZoom,
+                    supports4K: supports4K, deviceTypeRaw: device.deviceType.rawValue
+                ))
+            }
 
             for format in device.formats {
                 let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+                let maxFPS = format.videoSupportedFrameRateRanges
+                    .map(\.maxFrameRate).max() ?? 0
+                // Resolusi video tertinggi: format video nyata device
+                // fisik saja (bukan format foto / virtual).
                 let pixels = dims.width * dims.height
-                if pixels > bestPixels {
+                if !isVirtual, maxFPS >= 24, pixels > bestPixels {
                     bestPixels = pixels
                     caps.maxResolution = "\(dims.width)x\(dims.height)"
                 }
-                let maxFPS = format.videoSupportedFrameRateRanges
-                    .map(\.maxFrameRate).max() ?? 0
                 caps.maxFPS = max(caps.maxFPS, Int(maxFPS))
                 if dims.width >= 3840 && dims.height >= 2160 && maxFPS >= 60 {
-                    caps.supports4K60 = true
+                    if isVirtual {
+                        caps.virtualSupports4K60 = true
+                    } else if device.deviceType == .builtInWideAngleCamera,
+                              device.position == .back {
+                        caps.supports4K60 = true
+                    }
                 }
                 if maxFPS >= 120 {
                     caps.supportsSlowMotion = true

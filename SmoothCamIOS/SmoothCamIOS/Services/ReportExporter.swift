@@ -27,7 +27,7 @@ enum ReportExporter {
         lines.append("Stabilisasi perangkat (OIS): \(profile.hasOIS ? "Tersedia" : "Tidak tersedia")")
         lines.append("Resolusi video maks: \(profile.maxVideoResolution)")
         lines.append("FPS maks: \(profile.maxFPS)")
-        lines.append("4K/60: \(profile.supports4K60 ? "Didukung" : "Tidak didukung")")
+        lines.append("4K/60 kamera utama: \(profile.supports4K60 ? "Didukung" : "Tidak didukung")")
         lines.append("Slo-Mo: \(profile.supportsSlowMotion ? "Didukung" : "Tidak didukung")")
         lines.append("Mesin yang disarankan: \(profile.recommendedEngine == .ai ? "AI penuh" : "Mode Lite")")
         lines.append("Kualitas kaca: \(profile.glassQuality == .full ? "Penuh" : "Hemat daya")")
