@@ -64,6 +64,14 @@ struct ZoomWheel: View {
                     .buttonStyle(DSPressButtonStyle())
                     .font(.dsMonoSmall)
                     .foregroundStyle(Color.dsAccentOnDark)
+                    // PERBAIKAN 13 Des 2026 (diagnosis v7 "menu bawah
+                    // tidak bisa ditekan"): target tap 0.5x sebelumnya
+                    // hanya sebesar teks mono kecil (jauh di bawah 44pt)
+                    // — tap meleset sedikit mengenai disc yang tidak
+                    // punya aksi tap tunggal dan terasa mati. Perbesar
+                    // area sentuh ke 44x28 tanpa mengubah tampilan teks.
+                    .frame(minWidth: 44, minHeight: 28)
+                    .contentShape(Rectangle())
                     .accessibilityLabel("Lensa ultrawide 0,5 kali")
                 }
             }

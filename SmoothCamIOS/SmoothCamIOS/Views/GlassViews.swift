@@ -96,6 +96,17 @@ struct DSFallbackGlass<S: Shape>: ViewModifier {
         } else {
             content
                 .background(.ultraThinMaterial, in: shape)
+                // PERBAIKAN 13 Des 2026 (v7 "menu bawah tidak bisa
+                // ditekan"): kedua overlay dekoratif ini WAJIB
+                // allowsHitTesting(false). Fill gradasi menutupi seluruh
+                // bounds container — tanpa ini, overlay menelan semua tap
+                // yang ditujukan ke kontrol di DALAM container (chip
+                // ModeCarousel, kartu StabilizationPanel, slider
+                // CinematicPanel/ProPanel) karena Button di dalam
+                // container bukan ancestor overlay. Tombol kaca bundar
+                // (gir/diagnostik) tetap hidup karena overlay-nya di
+                // dalam label Button itu sendiri. Pola yang sama sudah
+                // dipakai overlay dekoratif di Overlays.swift.
                 .overlay {
                     shape.fill(
                         LinearGradient(
@@ -107,6 +118,7 @@ struct DSFallbackGlass<S: Shape>: ViewModifier {
                             endPoint: .bottom
                         )
                     )
+                    .allowsHitTesting(false)
                 }
                 .overlay {
                     // PERBAIKAN 11 Des 2026 (build #92): strokeBorder hanya
@@ -114,6 +126,7 @@ struct DSFallbackGlass<S: Shape>: ViewModifier {
                     // generik S: Shape — pakai stroke (garis 0,75pt,
                     // selisih visual dengan strokeBorder diabaikan).
                     shape.stroke(.white.opacity(0.35), lineWidth: 0.75)
+                        .allowsHitTesting(false)
                 }
                 .shadow(color: .black.opacity(0.28), radius: shadowRadius, x: 0, y: 6)
         }
