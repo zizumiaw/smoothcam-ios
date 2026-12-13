@@ -105,7 +105,7 @@ struct ZoomCapability {
                 Double(device.maxAvailableVideoZoomFactor)
             )
         }
-        if activeDeviceIsVirtual {
+        if capability.hasVirtualDevice {
             // Virtual device mencakup ultrawide 0.5x.
             capability.minFactor = 0.5
         }
